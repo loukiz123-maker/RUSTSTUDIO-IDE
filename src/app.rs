@@ -1061,6 +1061,15 @@ impl RustStudioApp {
         self.push_status(format!("Проект открыт: {}", dir.display()));
     }
 
+    /// Проверить, доступен ли `python3` в PATH (без блокирования UI).
+    fn python3_available() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
     /// Проверить наличие интерпретора/компилятора/Git в среде и
     /// вывести результат в строку состояния (без блокирования UI).
     fn check_environment(&mut self) {
@@ -1135,6 +1144,16 @@ impl RustStudioApp {
             self.push_status("Файл не привязан к пути — сохраните его для запуска".to_string());
             return;
         };
+        // Чёткое сообщение, если интерпретатор для языка файла не установлен.
+        if crate::terminal::interpreter_for(&path).is_some()
+            && !Self::python3_available()
+        {
+            self.push_status(
+                "Не установлен интерпретатор Python (python3) — установите его (например, sudo pacman -S python) и повторите запуск"
+                    .to_string(),
+            );
+            return;
+        }
         let path = path.to_path_buf();
         self.start_run(path);
     }
@@ -1301,6 +1320,15 @@ impl RustStudioApp {
             self.push_status("Файл не привязан к пути — сохраните его для отладки".to_string());
             return;
         };
+        // Отладка опирается на `python3 -m pdb`: без интерпретора сказать
+        // чётко, что отладчик недоступен, а не показывать пустой вывод.
+        if !Self::python3_available() {
+            self.push_status(
+                "Не установлен интерпретатор Python (python3) — отладка pdb недоступна: установите Python и повторите"
+                    .to_string(),
+            );
+            return;
+        }
         let path = path.to_path_buf();
         // Путь для сообщения в статусной строке — копия, так как `path`
         // перемещается в closure для запуска процесса.
