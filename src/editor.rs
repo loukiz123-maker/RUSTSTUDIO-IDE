@@ -427,7 +427,7 @@ pub fn add_next_occurrence(doc: &mut Document) -> bool {
                 .iter()
                 .find(|&i| *i + 1 < ranges.len() && !selected_idx.contains(&(*i + 1)))
                 .map(|i| i + 1)
-                .unwrap_or_else(|| {
+                .or_else(|| {
                     // Не нашли следующего после выбранных — берём первое
                     // невыбранное в порядке текста.
                     ranges
@@ -435,8 +435,13 @@ pub fn add_next_occurrence(doc: &mut Document) -> bool {
                         .enumerate()
                         .find(|(i, _)| !selected_idx.contains(i))
                         .map(|(i, _)| i)
-                        .unwrap()
                 });
+            // По логике здесь всегда есть невыбранное совпадение (не все
+            // выбраны), но из соображений устойчивости — без паники:
+            // если вдруг ничего не нашлось, просто не меняем выбор.
+            let Some(next) = next else {
+                return true;
+            };
             let r = ranges[next].clone();
             selections.push(Selection::new(r.start, r.end));
         }

@@ -612,6 +612,23 @@ impl RustStudioApp {
         }
     }
 
+    /// Привести состояние в безопасное, чтобы приложение не падало на
+    /// стадии отрисовки. Гарантирует:
+    /// - хотя бы один документ (пустой, если все закрыты);
+    /// - `active` и `split_doc` в пределах числа документов.
+    fn ensure_valid_state(&mut self) {
+        if self.documents.is_empty() {
+            self.documents.push(Document::from_text(String::new()));
+            self.active = 0;
+        }
+        if self.active >= self.documents.len() {
+            self.active = self.documents.len() - 1;
+        }
+        if self.split_active && self.split_doc >= self.documents.len() {
+            self.split_doc = self.active;
+        }
+    }
+
     /// Путь к файлу настроек.
     fn settings_path() -> PathBuf {
         let base = std::env::var("HOME")
@@ -2226,6 +2243,10 @@ fn send_debug_commands_to_job(job: &mut DebugJob, commands: &[String]) {
 
 impl eframe::App for RustStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
+        // Гарантируем безопасное состояние перед любым отрисовкой/обращением:
+        // индексы в пределах, документов хотя бы один — чтобы приложение
+        // не могло упасть из-за ставшего невалидным индекса.
+        self.ensure_valid_state();
         // Обрабатываем горячие клавиши.
         self.handle_shortcuts(ctx);
         // Собираем вывод и проверяем завершение запущенных программ.
@@ -3134,7 +3155,13 @@ impl eframe::App for RustStudioApp {
 
         // ---- Центральная панель: вкладки + редактор ----
         egui::CentralPanel::default().show(ctx, |ui| {
-            if self.documents.is_empty() {
+            // Стартовый экран показывается, пока нет открытого реального
+            // файла: либо документов нет, либо остался только пустой
+            // placeholder (без пути) — такой же, как после запуска без
+            // файлов. При открытии файла/проекта переходит к редактору.
+            let no_real_file = self.documents.is_empty()
+                || (self.documents.len() == 1 && self.documents[0].path().is_none());
+            if no_real_file {
                 // Стартовый экран: действия и список недавних проектов.
                 self.render_startup_screen(ui);
                 return;
