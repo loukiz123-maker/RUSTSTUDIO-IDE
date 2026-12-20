@@ -1275,9 +1275,11 @@ fn test_interpreter_selection() {
 }
 
 #[test]
-fn test_debugger_marked_unavailable() {
-    // Реальная отладка пока не подключена — UI должен это отражать.
-    assert!(!crate::debugger::AVAILABLE);
+fn test_debugger_available_with_protocol() {
+    // Реальная отладка подключена (pdb) — UI предоставляет управление.
+    assert!(crate::debugger::AVAILABLE);
+    // Запасное сообщение всё ещё существует на случай, если отладка
+    // в какой-то версии окажется недоступной.
     assert!(!crate::debugger::UNAVAILABLE_MESSAGE.is_empty());
 }
 
@@ -1578,4 +1580,170 @@ fn test_word_bounds() {
     assert_eq!(editor::word_bounds("abc def", 4), Some((4, 7)));
     // Позиция внутри слова с конца.
     assert_eq!(editor::word_bounds("hello world", 10), Some((6, 11)));
+}
+
+// ---------------------------------------------------------------------------
+// Протокол отладчика pdb (src/pdb.rs)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pdb_prompt() {
+    assert!(crate::pdb::has_prompt("some output\n> /home/me/x.py(12)<module>\n(Pdb) "));
+    assert!(!crate::pdb::has_prompt("nothing here"));
+    assert_eq!(crate::pdb::PROMPT, "(Pdb)");
+}
+
+#[test]
+fn test_pdb_break_commands() {
+    assert_eq!(crate::pdb::break_command("a/b.py", 33), "break a/b.py:33");
+    let pairs = vec![("a.py".to_string(), 1usize), ("b.py".to_string(), 2usize)];
+    let cmds = crate::pdb::breakpoint_commands(&pairs);
+    assert_eq!(cmds, vec!["break a.py:1", "break b.py:2"]);
+}
+
+#[test]
+fn test_pdb_step_commands() {
+    use crate::pdb::StepAction;
+    assert_eq!(crate::pdb::step_command(StepAction::Continue), "continue");
+    assert_eq!(crate::pdb::step_command(StepAction::Next), "next");
+    assert_eq!(crate::pdb::step_command(StepAction::Step), "step");
+    assert_eq!(crate::pdb::step_command(StepAction::Return), "return");
+    assert_eq!(crate::pdb::step_command(StepAction::Quit), "quit");
+}
+
+#[test]
+fn test_pdb_stopped_row() {
+    // Формат pdb: путь(строка)<функция>
+    assert_eq!(
+        crate::pdb::stopped_row("/home/me/project/main.py(17)<module>"),
+        Some(17)
+    );
+    assert_eq!(
+        crate::pdb::stopped_row("  > /tmp/a.py(42)<f>\n(Pdb) "),
+        Some(42)
+    );
+    // Последнее совпадение wins.
+    assert_eq!(
+        crate::pdb::stopped_row("main.py(5)<module>\nmain.py(9)<f>"),
+        Some(9)
+    );
+    // Если нет .py — отрабатывает общий парсинг `(N)`.
+    assert_eq!(crate::pdb::stopped_row("file(123)"), Some(123));
+    assert_eq!(crate::pdb::stopped_row("nothing"), None);
+}
+
+#[test]
+fn test_pdb_parse_locals_simple() {
+    let text = "{'x': 1, 'y': 'hello', 'z': None}";
+    let vars = crate::pdb::parse_locals(text);
+    assert_eq!(vars.get("x").map(|s| s.as_str()), Some("1"));
+    assert_eq!(vars.get("y").map(|s| s.as_str()), Some("'hello'"));
+    assert_eq!(vars.get("z").map(|s| s.as_str()), Some("None"));
+}
+
+#[test]
+fn test_pdb_parse_locals_nested_structures() {
+    // Вложенные скобки и скобки внутри строк — не путать с разделителями.
+    let text = "{'items': [1, 2, (3, 4)], 'cfg': {'a': 1, 'b': 'x,y'}, 's': 'a,b(c)'}";
+    let vars = crate::pdb::parse_locals(text);
+    assert_eq!(vars.get("items").map(|s| s.as_str()), Some("[1, 2, (3, 4)]"));
+    assert_eq!(vars.get("cfg").map(|s| s.as_str()), Some("{'a': 1, 'b': 'x,y'}"));
+    assert_eq!(vars.get("s").map(|s| s.as_str()), Some("'a,b(c)'"));
+    assert_eq!(vars.len(), 3);
+}
+
+#[test]
+fn test_pdb_parse_locals_quoted_and_escaped() {
+    let text = "{'name': 'O'Brien', 'path': '/tmp/a.py', 'esc': 'line\\nbreak'}";
+    let vars = crate::pdb::parse_locals(text);
+    assert_eq!(vars.get("name").map(|s| s.as_str()), Some("'O'Brien'"));
+    assert_eq!(vars.get("path").map(|s| s.as_str()), Some("'/tmp/a.py'"));
+    // Экранированный символ не путает парсер.
+    assert!(vars.contains_key("esc"));
+}
+
+#[test]
+fn test_pdb_parse_locals_empty_and_missing() {
+    assert!(crate::pdb::parse_locals("no dict here").is_empty());
+    assert!(crate::pdb::parse_locals("{").is_empty());
+    assert!(crate::pdb::parse_locals("{}").is_empty());
+}
+
+#[test]
+fn test_pdb_value_type() {
+    assert_eq!(crate::pdb::value_type("1"), "int");
+    assert_eq!(crate::pdb::value_type("-5"), "int");
+    assert_eq!(crate::pdb::value_type("'x'"), "str");
+    assert_eq!(crate::pdb::value_type("[1]"), "list");
+    assert_eq!(crate::pdb::value_type("{'a':1}"), "dict");
+    assert_eq!(crate::pdb::value_type("(1,2)"), "tuple");
+    assert_eq!(crate::pdb::value_type("None"), "None");
+    assert_eq!(crate::pdb::value_type("True"), "bool");
+    assert_eq!(crate::pdb::value_type("<function>"), "object");
+}
+
+/// Интеграционный тест: реальный `python3 -m pdb` по протоколу pdb.rs.
+///
+/// Пропускается, если в окружении нет `python3`. Проверяет:
+/// запуск, установку точки останова, приглашение, парсинг строки и
+/// переменных — ровно по тому же протоколу, что использует UI.
+#[test]
+fn test_pdb_real_session() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    if Command::new("python3").arg("--version").spawn().is_err() {
+        eprintln!("python3 не найден — интеграционный тест пропущен");
+        return;
+    }
+    let dir = std::env::temp_dir();
+    let script = dir.join("rs_ide_pdb_probe.py");
+    std::fs::write(
+        &script,
+        "def f(a):\n    b = a + 2\n    return b\n\nx = 10\nprint(f(x))\n",
+    )
+    .expect("запись временного скрипта");
+
+    let mut child = Command::new("python3")
+        .arg("-m")
+        .arg("pdb")
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("запуск pdb");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+
+    // Отправляем точки останова и continue, как делает start_debug_session.
+    // break по номеру строки — надёжно: pdb знает текущий файл.
+    // (breakpoint_commands по полному пути покрывается unit-тестом.)
+    writeln!(stdin, "break 2").expect("break");
+    writeln!(stdin, "{}", crate::pdb::step_command(crate::pdb::StepAction::Continue)).expect("continue");
+    writeln!(stdin, "{}", crate::pdb::locals_command()).expect("locals");
+    // Завершаем сессию.
+    writeln!(stdin, "{}", crate::pdb::step_command(crate::pdb::StepAction::Quit)).expect("quit");
+    let _ = stdin.flush();
+
+    // Теперь читаем весь вывод до EOF (процесс завершился после quit).
+    let stdout = child.stdout.take().expect("stdout");
+    let mut out = Vec::new();
+    let reader = BufReader::new(stdout);
+    for line in reader.lines() {
+        out.push(line.expect("строка"));
+    }
+    let _ = child.wait();
+
+    let text = out.join("\n");
+    assert!(crate::pdb::has_prompt(&text), "ожидаем приглашение pdb:\n{text}");
+    assert_eq!(
+        crate::pdb::stopped_row(&text),
+        Some(2),
+        "ожидаем остановку на строке 2:\n{text}"
+    );
+    // Переменные: `p locals()` печатает словарь локалей текущего кадра
+    // (здесь — функция `f`), поэтому проверяем её параметр.
+    let vars = crate::pdb::parse_locals(&text);
+    assert!(vars.contains_key("a"), "ожидаем параметр a в локалях:\n{text}");
+    std::fs::remove_file(&script).ok();
 }

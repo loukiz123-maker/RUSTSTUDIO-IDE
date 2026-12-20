@@ -14,6 +14,7 @@ mod document;
 mod editor;
 mod filetree;
 mod panels;
+mod pdb;
 mod pyintel;
 mod syntax;
 mod theme;

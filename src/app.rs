@@ -4,9 +4,10 @@
 //! хлебные крошки, миникарту, панель поиска/замены, панель команд,
 //! панель отладки и строку состояния. Горячие клавиши обрабатываются
 //! здесь. Запуск программ выполняется асинхронно (см. `start_run`),
-//! отладка пока недоступна (см. `debugger_available()`).
+//! отладка реализована на pdb (см. `start_debug_session`).
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -71,13 +72,15 @@ pub struct RustStudioApp {
     search_panel: SearchPanel,
     /// Встроенная панель команд.
     terminal: Terminal,
-    /// Отладчик (пока недоступен — см. `debugger::AVAILABLE`).
+    /// Отладчик (реальная сессия pdb, см. `debugger::AVAILABLE`).
     debugger: Debugger,
     /// Открыт диалог «Сохранить как…».
     save_as_dialog: Option<SaveAsDialog>,
     /// Асинхронные запуски программ (терминальная команда `run` и
     /// кнопка «Запустить»).
     runs: Vec<RunJob>,
+    /// Активная сессия отладки (pdb).
+    debug_job: Option<DebugJob>,
     /// Тема.
     theme: Theme,
     /// Состояние редактора.
@@ -403,6 +406,33 @@ pub struct RunJob {
     pub stopped: bool,
 }
 
+/// Сессия отладки Python (`python3 -m pdb`).
+///
+/// Процесс отладчика живёт в рабочем потоке: вывод поступает в UI по
+/// каналу, команды (шаги, точки останова, переменные) отправляются
+/// через stdin. Приглашение `(Pdb)` в выводе означает приостановку —
+/// тогда фиксируется строка и запрашиваются переменные.
+pub struct DebugJob {
+    /// Процесс `python3 -m pdb <файл>`.
+    pub child: std::process::Child,
+    /// stdin процесса для отправки команд pdb.
+    pub stdin: Option<std::process::ChildStdin>,
+    /// Приём вывода (stdout+stderr) от воркер-потоков процесса.
+    pub rx: std::sync::mpsc::Receiver<String>,
+    /// Буфер вывода с лимитом.
+    pub output: crate::terminal::OutputBuffer,
+    /// Ждём ли приостановку (отправлена команда выполнения/шага).
+    pub awaiting_pause: bool,
+    /// С какого объёма вывода сканировать новое приглашение.
+    pub scan_from: usize,
+    /// До какого объёма вывода уже собраны переменные (для `p locals()`).
+    pub locals_scanned: usize,
+    /// Завершилась ли сессия.
+    pub finished: bool,
+    /// Код возврата процесса.
+    pub exit_code: Option<i32>,
+}
+
 impl RustStudioApp {
     /// Создать приложение.
     pub fn new(root: impl Into<PathBuf>, files: Vec<PathBuf>) -> Self {
@@ -423,6 +453,7 @@ impl RustStudioApp {
             debugger: Debugger::new(),
             save_as_dialog: None,
             runs: Vec::new(),
+            debug_job: None,
             theme,
             editor_state: EditorState::default(),
             status_messages: VecDeque::new(),
@@ -1077,6 +1108,278 @@ impl RustStudioApp {
         }
     }
 
+    /// Запустить сессию отладки для активного файла: `python3 -m pdb`
+    /// в рабочем потоке, точки останова загружаются перед `continue`.
+    fn start_debug_session(&mut self) {
+        if self.debug_job.as_ref().map(|j| !j.finished).unwrap_or(false) {
+            self.push_status("Сначала остановите текущую сессию отладки".to_string());
+            return;
+        }
+        let Some(doc) = self.documents.get(self.active) else {
+            self.push_status("Нет открытого файла для отладки".to_string());
+            return;
+        };
+        let Some(path) = doc.path() else {
+            self.push_status("Файл не привязан к пути — сохраните его для отладки".to_string());
+            return;
+        };
+        let path = path.to_path_buf();
+        // Путь для сообщения в статусной строке — копия, так как `path`
+        // перемещается в closure для запуска процесса.
+        let path_label = path.display().to_string();
+        // Рабочие потоки читают вывод процесса и отправляют куски в UI.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let spawn_result = std::thread::spawn(move || -> std::io::Result<(std::process::Child, std::process::ChildStdin)> {
+            let mut cmd = std::process::Command::new("python3");
+            cmd.arg("-m")
+                .arg("pdb")
+                .arg(&path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take();
+            let mut pipe_tx = tx.clone();
+            if let Some(mut out) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match std::io::Read::read(&mut out, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                if pipe_tx.send(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            if let Some(mut err) = child.stderr.take() {
+                let err_tx = tx;
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match std::io::Read::read(&mut err, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                if err_tx.send(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            Ok((child, stdin))
+        })
+        .join();
+
+        match spawn_result {
+            Ok(Ok((child, stdin))) => {
+                let mut job = DebugJob {
+                    child,
+                    stdin,
+                    rx,
+                    output: crate::terminal::OutputBuffer::new(),
+                    awaiting_pause: false,
+                    scan_from: 0,
+                    locals_scanned: 0,
+                    finished: false,
+                    exit_code: None,
+                };
+                // Загружаем точки останова и стартуем выполнение.
+                let pairs: Vec<(String, usize)> = self
+                    .debugger
+                    .breakpoints
+                    .iter()
+                    .filter(|b| b.enabled)
+                    .map(|b| (b.file.clone(), b.row))
+                    .collect();
+                let mut commands = crate::pdb::breakpoint_commands(&pairs);
+                commands.push(crate::pdb::step_command(crate::pdb::StepAction::Continue).to_string());
+                send_debug_commands_to_job(&mut job, &commands);
+                // Теперь ждём приостановку — сканируем только новый вывод.
+                job.awaiting_pause = true;
+                job.scan_from = job.output.text().chars().count();
+                self.debug_job = Some(job);
+                self.debugger.state = DebugState::Running;
+                self.show_debugger = true;
+                self.push_status(format!("Отладка запущена: {path_label}"));
+            }
+            Ok(Err(e)) => {
+                self.push_status(format!(
+                    "Не удалось запустить отладку «{path_label}»: {e}"
+                ));
+            }
+            Err(_) => {
+                self.push_status(format!(
+                    "Не удалось запустить отладку «{path_label}»: сбой воркер-потока"
+                ));
+            }
+        }
+    }
+
+
+    /// Выполнить действие пошагового выполнения (если есть активная
+    /// сессия): отправить команду pdb и перейти в состояние «ожидаем
+    /// приостановку», сканирующее только свежий вывод.
+    fn debug_step(&mut self, action: crate::pdb::StepAction) {
+        let Some(job) = self.debug_job.as_mut() else {
+            self.push_status("Сначала запустите отладку (F5)".to_string());
+            return;
+        };
+        if job.finished {
+            self.push_status("Сессия отладки уже завершена — запустите новую (F5)".to_string());
+            return;
+        }
+        send_debug_commands_to_job(
+            job,
+            &[crate::pdb::step_command(action).to_string()],
+        );
+        job.awaiting_pause = true;
+        job.scan_from = job.output.text().chars().count();
+        self.debugger.state = DebugState::Running;
+    }
+
+    /// Остановить сессию отладки: send `quit`, затем гарантированно
+    /// довести процесс до конца.
+    fn stop_debug(&mut self) {
+        if let Some(job) = self.debug_job.as_mut() {
+            if !job.finished {
+                send_debug_commands_to_job(
+                    job,
+                    &[crate::pdb::step_command(crate::pdb::StepAction::Quit).to_string()],
+                );
+                let _ = job.child.wait();
+                // Гарантия: процесс не останется висящим.
+                let _ = job.child.kill();
+                let _ = job.child.wait();
+            }
+            job.finished = true;
+            job.awaiting_pause = false;
+        }
+        self.debugger.state = DebugState::Finished;
+        self.push_status("Отладка останована".to_string());
+    }
+
+    /// Завершить сессию и очистить её вывод.
+    fn clear_debug(&mut self) {
+        self.stop_debug();
+        self.debug_job = None;
+        self.debugger.variables.clear();
+    }
+
+    /// Собраться с выводом сессии отладки, обработать приглашение pdb.
+    ///
+    /// Зовётся каждым кадром из UI-потока: соберём куски из канала,
+    /// проверим завершение процесса, при приглашении — фиксируем
+    /// строку остановки и запрашиваем переменные.
+    fn poll_debug(&mut self) {
+        let Some(job) = self.debug_job.as_mut() else {
+            return;
+        };
+        // Собираем всё, что пришло из воркер-потоков.
+        loop {
+            match job.rx.try_recv() {
+                Ok(chunk) => job.output.push_str(&chunk),
+                Err(_) => break,
+            }
+        }
+        if job.finished {
+            return;
+        }
+        // Процесс завершился.
+        if let Ok(Some(status)) = job.child.try_wait() {
+            job.exit_code = status.code();
+            job.finished = true;
+            job.awaiting_pause = false;
+            // Собираем оставшийся вывод.
+            loop {
+                match job.rx.try_recv() {
+                    Ok(chunk) => job.output.push_str(&chunk),
+                    Err(_) => break,
+                }
+            }
+            if matches!(&self.debugger.state, DebugState::Running) {
+                self.debugger.state = DebugState::Finished;
+            }
+            return;
+        }
+        // Сборка вывода, действий и статусов: job заимствует
+        // `self.debug_job`, поэтому методы `&mut self` вызываются после
+        // `drop(job)`.
+        let out = job.output.text().to_string();
+        // pdb сообщает о завершении программы после `continue` в конце.
+        if out.contains("The program finished") {
+            send_debug_commands_to_job(job, &[crate::pdb::step_command(crate::pdb::StepAction::Quit)]);
+            job.finished = true;
+            job.awaiting_pause = false;
+            drop(job);
+            self.debugger.state = DebugState::Finished;
+            self.push_status("Программа завершилась — отладка завершена".to_string());
+            return;
+        }
+        // Приглашение в свежей части вывода — приостановлены.
+        let mut pause_row: Option<usize> = None;
+        let mut pause_file = String::new();
+        let mut request_locals = false;
+        if job.awaiting_pause {
+            let from = job.scan_from.min(out.chars().count());
+            let fresh: String = out.chars().skip(from).collect();
+            if crate::pdb::has_prompt(&fresh) {
+                job.awaiting_pause = false;
+                let row = crate::pdb::stopped_row(&fresh)
+                    .or_else(|| crate::pdb::stopped_row(&out));
+                let file = self
+                    .documents
+                    .get(self.active)
+                    .and_then(|d| d.path())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                pause_row = row;
+                pause_file = file;
+                // Запрашиваем переменные для окна; их вывод соберём позже.
+                job.locals_scanned = out.chars().count();
+                request_locals = true;
+            }
+        }
+        // Если приостановлены (сейчас или до этого кадра) — парсим
+        // дошедший словарь переменных.
+        let was_paused = matches!(&self.debugger.state, DebugState::Paused { .. });
+        let mut pending_vars: Vec<(String, String, String)> = Vec::new();
+        if was_paused || pause_row.is_some() {
+            let out = job.output.text().to_string();
+            let from = job.locals_scanned.min(out.chars().count());
+            let fresh: String = out.chars().skip(from).collect();
+            for (name, value) in crate::pdb::parse_locals(&fresh) {
+                let type_name = crate::pdb::value_type(&value);
+                pending_vars.push((name, value, type_name));
+            }
+        }
+        let finished_signal = job.finished;
+        let status_pause = pause_row;
+        let mut cmds: Vec<String> = Vec::new();
+        if request_locals {
+            cmds.push(crate::pdb::locals_command());
+        }
+        send_debug_commands_to_job(job, &cmds);
+        drop(job);
+        if !finished_signal {
+            if let Some(row) = status_pause {
+                self.debugger.state = DebugState::Paused { row, file: pause_file };
+                self.push_status(format!("Остановлено на строке {row}"));
+            }
+            for (name, value, type_name) in pending_vars {
+                self.debugger.set_variable(name, value, type_name);
+            }
+        }
+    }
+
     /// Открыть диалог «Сохранить как…» для активного документа.
     ///
     /// Каталог диалога — каталог текущего файла (или корень проекта для
@@ -1501,12 +1804,28 @@ impl RustStudioApp {
     }
 }
 
+/// Отправить список команд в сессию отладки (через stdin процесса).
+///
+/// Отдельная функция, чтобы избежать конфликта заимствований: `job` —
+/// `&mut DebugJob`, а методы `&mut self` нельзя вызывать параллельно.
+fn send_debug_commands_to_job(job: &mut DebugJob, commands: &[String]) {
+    if let Some(stdin) = job.stdin.as_mut() {
+        for cmd in commands {
+            let _ = stdin.write_all(cmd.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        let _ = stdin.flush();
+    }
+}
+
 impl eframe::App for RustStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         // Обрабатываем горячие клавиши.
         self.handle_shortcuts(ctx);
         // Собираем вывод и проверяем завершение запущенных программ.
         self.poll_runs();
+        // Собираем вывод сессии отладки и фиксируем приостановку pdb.
+        self.poll_debug();
         // Автосохранение (периодическое).
         self.tick_autosave();
 
@@ -3499,41 +3818,49 @@ impl RustStudioApp {
         if input.modifiers.ctrl && input.key_pressed(egui::Key::Space) {
             self.run_completion();
         }
-        // F5 / Shift+F5 — запуск / останов отладки.
-        // Пока реальная отладка не реализована (см. debugger::AVAILABLE),
-        // эти клавиши не управляют процессом — показываем явное сообщение.
+        // F5 / Shift+F5 — запуск / останов сессии отладки (pdb).
         if input.key_pressed(egui::Key::F5) {
             if debugger_available() {
-                self.debugger.start();
-                self.push_status("Запуск отладки".to_string());
+                self.start_debug_session();
             } else {
                 self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
             }
         }
         if input.modifiers.shift && input.key_pressed(egui::Key::F5) {
             if debugger_available() {
-                self.debugger.stop();
-                self.push_status("Остановка отладки".to_string());
+                self.stop_debug();
             } else {
                 self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
             }
         }
-        // F10 — шаг.
+        // F10 — шаг (step), F9 — продолжить (continue).
         if input.key_pressed(egui::Key::F10) {
             if !debugger_available() {
                 self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            } else {
+                self.debug_step(crate::pdb::StepAction::Step);
             }
         }
-        // F9 — продолжить выполнение.
         if input.key_pressed(egui::Key::F9) {
             if !debugger_available() {
                 self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            } else {
+                self.debug_step(crate::pdb::StepAction::Continue);
             }
         }
-        // F11 / Shift+F11 — шаг внутрь / из.
+        // F11 / Shift+F11 — внутрь (next) / из функции (return).
         if input.key_pressed(egui::Key::F11) {
             if !debugger_available() {
                 self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            } else {
+                self.debug_step(crate::pdb::StepAction::Next);
+            }
+        }
+        if input.modifiers.shift && input.key_pressed(egui::Key::F11) {
+            if !debugger_available() {
+                self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            } else {
+                self.debug_step(crate::pdb::StepAction::Return);
             }
         }
         // Ctrl+Shift+[ / ] — свернуть/развернуть блок в строке курсора.
@@ -4973,7 +5300,44 @@ impl RustStudioApp {
             },
             None => Vec::new(),
         };
-        self.render_gutter(ui, &out, &fold_rows, line_range, &line_starts, cursor_row, &bookmark_rows);
+        // Точек останова в гутере: все активные, совпадающие с активным
+        // файлом, с привязкой к текущему файлу отладчика.
+        let breakpoint_rows: Vec<usize> = match self.documents.get(doc_idx) {
+            Some(doc) => match doc.path() {
+                Some(p) => {
+                    let path = p.display().to_string();
+                    self.debugger
+                        .breakpoints
+                        .iter()
+                        .filter(|b| b.enabled && b.file == path)
+                        .map(|b| b.row)
+                        .collect()
+                }
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        // Текущая строка отладчика (подсветка), если она в этом файле.
+        let debug_row = match (&self.debugger.state, self.documents.get(doc_idx)) {
+            (DebugState::Paused { row, file }, Some(doc)) => {
+                match (doc.path(), file.as_str()) {
+                    (Some(p), f) if p.display().to_string() == f => Some(*row),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        self.render_gutter(
+            ui,
+            &out,
+            &fold_rows,
+            line_range,
+            &line_starts,
+            cursor_row,
+            &bookmark_rows,
+            &breakpoint_rows,
+            debug_row,
+        );
 
         // Применить сдвиг курсора за авто-отступ (после использования out).
         if let Some((range, id)) = cursor_adjust {
@@ -5167,6 +5531,8 @@ impl RustStudioApp {
         line_starts: &[usize],
         cursor_row: Option<usize>,
         bookmark_rows: &[usize],
+        breakpoint_rows: &[usize],
+        debug_row: Option<usize>,
     ) {
         if out.galley.rows.is_empty() {
             return;
@@ -5280,6 +5646,35 @@ impl RustStudioApp {
                     );
                 }
             }
+            }
+        }
+        // Подсветка строки, на которой приостановлен отладчик.
+        if let Some(line) = debug_row {
+            if let Some(gidx) = row_of_line(line) {
+                if let Some(placed) = out.galley.rows.get(gidx) {
+                    let y0 = out.galley_pos.y + placed.pos.y - 2.0;
+                    let y1 = y0 + row_h + 4.0;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(0.0, y0), egui::pos2(44.0, y1)),
+                        0.0,
+                        self.theme.debugger_row,
+                    );
+                }
+            }
+        }
+        // Маркеры точек останова (точечный знак слева в гуттере).
+        let bp_x = out.galley_pos.x - 44.0 + 2.0;
+        for row in breakpoint_rows {
+            if let Some(gidx) = row_of_line(*row) {
+                if let Some(placed) = out.galley.rows.get(gidx) {
+                    let y = out.galley_pos.y + placed.pos.y + row_h * 0.5;
+                    ui.painter().circle(
+                        egui::pos2(bp_x + 4.0, y),
+                        3.0,
+                        egui::Stroke::new(1.0, self.theme.accent),
+                        egui::Color32::TRANSPARENT,
+                    );
+                }
             }
         }
     }
@@ -5598,45 +5993,25 @@ impl RustStudioApp {
 
     /// Отрисовать панель отладки.
     ///
-    /// Пока реальная отладка не реализована (см. `debugger::AVAILABLE`),
-    /// показывается явное сообщение, а все действия отключаются — чтобы
-    /// не давать пользователю запуска и шага «отладки», которая ничего
-    /// не отлаживает.
+    /// Реальная отладка подключена (см. `debugger::AVAILABLE`): сессия
+    /// `python3 -m pdb` запускается F5, выполнение управляется через
+    /// шаги и точки останова, вывод показывается в этой панели.
     fn render_debugger(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            egui::RichText::new(crate::debugger::UNAVAILABLE_MESSAGE)
-                .small()
-                .color(self.theme.warning),
-        );
         if !debugger_available() {
             ui.label(
-                egui::RichText::new("План подключения реального Python-отладчика — в README")
+                egui::RichText::new(crate::debugger::UNAVAILABLE_MESSAGE)
                     .small()
-                    .color(self.theme.hint),
+                    .color(self.theme.warning),
             );
-            // Все действия отключены: у отладки нет реального процесса.
-            ui.horizontal(|ui| {
-                ui.add_enabled(false, egui::Button::new("Запустить"));
-                ui.add_enabled(false, egui::Button::new("Продолжить"));
-                ui.add_enabled(false, egui::Button::new("Шаг"));
-                ui.add_enabled(false, egui::Button::new("Внутрь"));
-                ui.add_enabled(false, egui::Button::new("Из"));
-                ui.add_enabled(false, egui::Button::new("Стоп"));
-            });
-            ui.add_enabled(false, egui::Button::new("Точку останова"));
-            ui.horizontal(|ui| {
-                ui.add_enabled(false, egui::Button::new("Очистить точки останова"));
-            });
             return;
         }
-        // Реальная отладка доступна — показываем контролы управления.
         self.render_debugger_controls(ui);
     }
 
     /// Контролы отладки (запуск, шаги, переменные, точки останова).
     /// Зовётся только при `debugger_available()`.
     fn render_debugger_controls(&mut self, ui: &mut egui::Ui) {
-        // Информация о текущей строке активного файла для точки останова.
+        // Информация о текущей строке активного документа для точки останова.
         let bp_info = self.active_doc().and_then(|doc| {
             let path = doc.path()?;
             let row = doc
@@ -5646,7 +6021,7 @@ impl RustStudioApp {
             Some((path.display().to_string(), row))
         });
 
-        let state_str = match self.debugger.state {
+        let state_str = match &self.debugger.state {
             DebugState::Idle => "Ожидание",
             DebugState::Running => "Выполнение",
             DebugState::Paused { .. } => "Приостановлен",
@@ -5660,24 +6035,24 @@ impl RustStudioApp {
 
         // Кнопки управления.
         ui.horizontal(|ui| {
-            if ui.button("Запустить").clicked() {
-                self.debugger.start();
+            if ui.button("Запустить (F5)").clicked() {
+                self.start_debug_session();
                 self.push_status("Запуск отладки".to_string());
             }
-            if ui.button("Продолжить").clicked() {
-                self.debugger.continue_run();
+            if ui.button("Продолжить (F9)").clicked() {
+                self.debug_step(crate::pdb::StepAction::Continue);
             }
-            if ui.button("Шаг").clicked() {
-                self.debugger.step_over();
+            if ui.button("Шаг (F10)").clicked() {
+                self.debug_step(crate::pdb::StepAction::Step);
             }
-            if ui.button("Внутрь").clicked() {
-                self.debugger.step_into();
+            if ui.button("Внутрь (F11)").clicked() {
+                self.debug_step(crate::pdb::StepAction::Next);
             }
-            if ui.button("Из").clicked() {
-                self.debugger.step_out();
+            if ui.button("Из (Shift+F11)").clicked() {
+                self.debug_step(crate::pdb::StepAction::Return);
             }
-            if ui.button("Стоп").clicked() {
-                self.debugger.stop();
+            if ui.button("Стоп (Shift+F5)").clicked() {
+                self.stop_debug();
                 self.push_status("Остановка отладки".to_string());
             }
         });
@@ -5685,6 +6060,18 @@ impl RustStudioApp {
             if let Some((file, row)) = bp_info {
                 self.debugger.toggle_breakpoint(file, row);
             }
+        }
+        ui.separator();
+
+        // Вывод сессии отладки.
+        ui.heading("Вывод pdb");
+        if let Some(job) = self.debug_job.as_ref() {
+            let out = job.output.text().to_string();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label(egui::RichText::new(out).code().small());
+            });
+        } else {
+            ui.label("Сессия не запущена — F5");
         }
         ui.separator();
 
@@ -5696,6 +6083,9 @@ impl RustStudioApp {
             .values()
             .map(|v| (v.name.clone(), v.value.clone(), v.type_name.clone()))
             .collect();
+        if vars.is_empty() {
+            ui.label("См. вывод pdb (команда p locals())");
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (name, mut value, type_name) in vars {
                 ui.horizontal(|ui| {
@@ -5784,11 +6174,18 @@ fn file_icon(path: &std::path::Path) -> &'static str {
 }
 
 /// Завершение работы приложения: корректно доводим до конца (или
-/// останавливаем) все запущенные программы, чтобы не оставлять висящих
-/// дочерних процессов.
+/// останавливаем) все запущенные программы и сессию отладки, чтобы не
+/// оставлять висящих дочерних процессов.
 impl Drop for RustStudioApp {
     fn drop(&mut self) {
         for job in self.runs.iter_mut() {
+            if !job.finished {
+                let _ = job.child.kill();
+                let _ = job.child.wait();
+                job.finished = true;
+            }
+        }
+        if let Some(job) = self.debug_job.as_mut() {
             if !job.finished {
                 let _ = job.child.kill();
                 let _ = job.child.wait();

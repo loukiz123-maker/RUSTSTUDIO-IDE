@@ -38,6 +38,8 @@ pub struct Theme {
     pub hint: Color32,
     /// Цвет подсветки вхождений слова под курсором.
     pub word_highlight: Color32,
+    /// Цвет подсветки строки, на которой приостановлен отладчик.
+    pub debugger_row: Color32,
 }
 
 impl Default for Theme {
@@ -59,6 +61,7 @@ impl Default for Theme {
             warning: Color32::from_rgb(230, 180, 70),
             hint: Color32::from_rgb(150, 150, 160),
             word_highlight: Color32::from_rgb(90, 120, 170),
+            debugger_row: Color32::from_rgb(90, 70, 30),
         }
     }
 }
@@ -81,6 +84,7 @@ pub fn light_theme() -> Theme {
         warning: Color32::from_rgb(180, 120, 0),
         hint: Color32::from_rgb(120, 120, 130),
         word_highlight: Color32::from_rgb(150, 170, 210),
+        debugger_row: Color32::from_rgb(255, 225, 170),
     }
 }
 
