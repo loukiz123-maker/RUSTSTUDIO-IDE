@@ -5833,37 +5833,6 @@ impl RustStudioApp {
     fn draw_split_separator(&self, ui: &mut egui::Ui, rect: egui::Rect) {
         ui.painter().rect_filled(rect, 0.0, self.theme.border);
     }
-}
-
-/// Посчитать новый split_ratio при перетаскивании разделителя: проекция
-/// курсора на размер панели, ограниченная [0.1, 0.9] — чтобы обе панели
-/// сплита всегда оставались согласованно минимально-широкими.
-fn clamp_split_ratio(pos: f32, size: f32) -> f32 {
-    if size <= 0.0 {
-        return 0.5;
-    }
-    (pos / size).clamp(0.1, 0.9)
-}
-
-#[cfg(test)]
-mod app_tests {
-    use super::clamp_split_ratio;
-
-    #[test]
-    fn split_ratio_clamps_to_bounds() {
-        // Средняя точка — 0.5.
-        assert_eq!(clamp_split_ratio(500.0, 1000.0), 0.5);
-        // За пределами — доводится до границы, а не выходит за неё.
-        assert_eq!(clamp_split_ratio(0.0, 1000.0), 0.1);
-        assert_eq!(clamp_split_ratio(50.0, 1000.0), 0.1);
-        assert_eq!(clamp_split_ratio(990.0, 1000.0), 0.9);
-        assert_eq!(clamp_split_ratio(1000.0, 1000.0), 0.9);
-        // Внутри диапазона — проходит без изменения.
-        assert_eq!(clamp_split_ratio(250.0, 1000.0), 0.25);
-        // Нулевой/отрицательный размер — безопасная нейтральная позиция.
-        assert_eq!(clamp_split_ratio(100.0, 0.0), 0.5);
-    }
-}
 
     /// Отрисовать гуттер: подсветка строки курсора, номера строк и
     /// маркеры свопов.
@@ -6537,5 +6506,35 @@ impl Drop for RustStudioApp {
                 job.finished = true;
             }
         }
+    }
+}
+
+/// Посчитать новый split_ratio при перетаскивании разделителя: проекция
+/// курсора на размер панели, ограниченная [0.1, 0.9] — чтобы обе панели
+/// сплита всегда оставались согласованно минимально-широкими.
+fn clamp_split_ratio(pos: f32, size: f32) -> f32 {
+    if size <= 0.0 {
+        return 0.5;
+    }
+    (pos / size).clamp(0.1, 0.9)
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::clamp_split_ratio;
+
+    #[test]
+    fn split_ratio_clamps_to_bounds() {
+        // Средняя точка — 0.5.
+        assert_eq!(clamp_split_ratio(500.0, 1000.0), 0.5);
+        // За пределами — доводится до границы, а не выходит за неё.
+        assert_eq!(clamp_split_ratio(0.0, 1000.0), 0.1);
+        assert_eq!(clamp_split_ratio(50.0, 1000.0), 0.1);
+        assert_eq!(clamp_split_ratio(990.0, 1000.0), 0.9);
+        assert_eq!(clamp_split_ratio(1000.0, 1000.0), 0.9);
+        // Внутри диапазона — проходит без изменения.
+        assert_eq!(clamp_split_ratio(250.0, 1000.0), 0.25);
+        // Нулевой/отрицательный размер — безопасная нейтральная позиция.
+        assert_eq!(clamp_split_ratio(100.0, 0.0), 0.5);
     }
 }
