@@ -121,6 +121,10 @@ pub struct RustStudioApp {
     rename_value: String,
     /// Индекс вкладки, закрывание которой требует подтверждения.
     pending_close: Option<usize>,
+    /// Требуется подтверждение проектной замены «Заменить все по
+    /// проекту» (перезаписываются файлы на диске — чтобы не потерять
+    /// данные без явного подтверждения).
+    confirm_replace_all: bool,
     /// Включить ли перенос строк в редакторе.
     word_wrap: bool,
     /// Размер шрифта редактора (масштаб Ctrl+= / Ctrl+-).
@@ -496,6 +500,7 @@ impl RustStudioApp {
             show_rename: false,
             rename_value: String::new(),
             pending_close: None,
+            confirm_replace_all: false,
             word_wrap: settings.word_wrap,
             font_size: settings.font_size,
             selected_path: None,
@@ -2718,6 +2723,25 @@ impl eframe::App for RustStudioApp {
                             self.replace_all_project();
                         }
                     });
+                    // Подтверждение проектной замены (перезапись файлов).
+                    if self.confirm_replace_all {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "⚠ Замена по проекту перезапишет файлы на диске"
+                                        .to_string(),
+                                )
+                                .small()
+                                .color(self.theme.warning),
+                            );
+                            if ui.button("Подтвердить замену").clicked() {
+                                self.replace_all_project();
+                            }
+                            if ui.button("Отмена").clicked() {
+                                self.confirm_replace_all = false;
+                            }
+                        });
+                    }
                     // Список результатов поиска с кликом-переходом.
                     if !self.search_results.is_empty() {
                         ui.separator();
@@ -4315,6 +4339,17 @@ impl RustStudioApp {
         if query.is_empty() {
             return;
         }
+        // Проектная замена перезаписывает файлы на диске — требуем
+        // явного подтверждения, чтобы не потерять данные случайно.
+        if !self.confirm_replace_all {
+            self.confirm_replace_all = true;
+            self.push_status(
+                "Замена по всему проекту перезапишет файлы на диске — нажмите «Заменить все» ещё раз для подтверждения"
+                    .to_string(),
+            );
+            return;
+        }
+        self.confirm_replace_all = false;
         let files = crate::panels::walk_files(&self.root);
         match self.search_panel.replace_all_in_project(&self.root, &files) {
             Ok(changes) => {
