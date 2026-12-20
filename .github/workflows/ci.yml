@@ -32,17 +32,27 @@ jobs:
           cargo test --verbose 2>&1 | tee /tmp/ci_test.log
           test ${PIPESTATUS[0]} -eq 0
 
+      - name: Release build
+        if: success()
+        run: |
+          cargo build --release --verbose 2>&1 | tee /tmp/ci_release.log
+          test ${PIPESTATUS[0]} -eq 0
+
       - name: Save logs
         if: always()
         run: |
           mkdir -p logs
           if [ -f /tmp/ci_build.log ]; then cp /tmp/ci_build.log logs/build.log; fi
           if [ -f /tmp/ci_test.log ]; then cp /tmp/ci_test.log logs/test.log; fi
+          if [ -f /tmp/ci_release.log ]; then cp /tmp/ci_release.log logs/release.log; fi
           if [ -f logs/build.log ]; then
             { echo '```'; tail -n 200 logs/build.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -f logs/test.log ]; then
             { echo '```'; tail -n 200 logs/test.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f logs/release.log ]; then
+            { echo '```'; tail -n 60 logs/release.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload logs
