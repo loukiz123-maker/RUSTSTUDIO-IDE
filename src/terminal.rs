@@ -1,50 +1,121 @@
-//! Встроенный терминал: логика работы с потоками команд.
+//! Встроенная панель команд: логика работы с введёнными командами.
 //!
 //! Хранит историю команд, вывод и текущий ввод. Собственное отображение
-//! и запуск процессов интегрируется в `app.rs`; здесь — только данные и
-//! простая логика (без зависимостей от egui).
+//! интегрируется в `app.rs`; здесь — только данные и простая логика
+//! (без зависимостей от egui).
+//!
+//! Это **не полноценный терминал**: поддерживается фиксированный набор
+//! встроенных команд (`help`, `pwd`, `cd`, `ls`, `cat`, `open`, `clear`)
+//! и асинхронный запуск программ через `run`. Полноценный shell
+//! (переадресация, фоновые процессы и т.п.) не поддерживается.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-    /// Результат выполнения команды терминала.
-    #[derive(Clone, Debug)]
-    pub struct CommandOutput {
-        /// Текст вывода.
-        pub text: String,
-        /// Код возврата (None — успешное выполнение).
-        pub exit_code: Option<i32>,
-        /// Файл, который нужно открыть в редакторе (команда `open`).
-        pub open_file: Option<PathBuf>,
-        /// Запрос очистки терминала (команда `clear`).
-        pub clear: bool,
-        /// Новый рабочий каталог (команда `cd`).
-        pub cwd: Option<PathBuf>,
-    }
+/// Результат выполнения команды панели команд.
+#[derive(Clone, Debug)]
+pub struct CommandOutput {
+    /// Текст вывода.
+    pub text: String,
+    /// Код возврата (None — успешное выполнение).
+    pub exit_code: Option<i32>,
+    /// Файл, который нужно открыть в редакторе (команда `open`).
+    pub open_file: Option<PathBuf>,
+    /// Запрос очистки панели (команда `clear`).
+    pub clear: bool,
+    /// Новый рабочий каталог (команда `cd`).
+    pub cwd: Option<PathBuf>,
+    /// Запрос асинхронного запуска программы (команда `run`).
+    ///
+    /// Сам процесс запускается в рабочем потоке приложения (см. `app.rs`),
+    /// чтобы не блокировать интерфейс; вывод показывается поступенно.
+    pub start_run: Option<PathBuf>,
+}
 
-    impl CommandOutput {
-        /// Успешный вывод без эффектов.
-        pub fn ok(text: String) -> Self {
-            CommandOutput {
-                text,
-                exit_code: None,
-                open_file: None,
-                clear: false,
-                cwd: None,
-            }
-        }
-
-        /// Ошибка с кодом возврата.
-        pub fn error(text: String) -> Self {
-            CommandOutput {
-                text,
-                exit_code: Some(1),
-                open_file: None,
-                clear: false,
-                cwd: None,
-            }
+impl CommandOutput {
+    /// Успешный вывод без эффектов.
+    pub fn ok(text: String) -> Self {
+        CommandOutput {
+            text,
+            exit_code: None,
+            open_file: None,
+            clear: false,
+            cwd: None,
+            start_run: None,
         }
     }
+
+    /// Ошибка с кодом возврата.
+    pub fn error(text: String) -> Self {
+        CommandOutput {
+            text,
+            exit_code: Some(1),
+            open_file: None,
+            clear: false,
+            cwd: None,
+            start_run: None,
+        }
+    }
+
+    /// Запрос асинхронного запуска программы.
+    pub fn start_run(path: PathBuf) -> Self {
+        CommandOutput {
+            text: String::new(),
+            exit_code: None,
+            open_file: None,
+            clear: false,
+            cwd: None,
+            start_run: Some(path),
+        }
+    }
+}
+
+/// Максимальный объём вывода запуска, который хранится в памяти и
+/// показывается в интерфейсе (в символах). Большие объёмы обрезаются
+/// с отметкой, чтобы панель не разрасталась бесконечно.
+pub const MAX_RUN_OUTPUT_CHARS: usize = 100_000;
+
+/// Буфер вывода запущенной программы с лимитом хранения.
+#[derive(Clone, Debug, Default)]
+pub struct OutputBuffer {
+    /// Сохранённый текст вывода.
+    text: String,
+    /// Накопилась ли обрезка (вывод превысил лимит).
+    truncated: bool,
+}
+
+impl OutputBuffer {
+    /// Создать пустой буфер.
+    pub fn new() -> Self {
+        OutputBuffer::default()
+    }
+
+    /// Добавить кусок вывода, обрезая по лимиту.
+    pub fn push_str(&mut self, chunk: &str) {
+        if self.text.chars().count() >= MAX_RUN_OUTPUT_CHARS {
+            self.truncated = true;
+            return;
+        }
+        let remaining = MAX_RUN_OUTPUT_CHARS - self.text.chars().count();
+        if chunk.chars().count() <= remaining {
+            self.text.push_str(chunk);
+        } else {
+            let take: String = chunk.chars().take(remaining).collect();
+            self.text.push_str(&take);
+            self.truncated = true;
+        }
+    }
+
+    /// Текст вывода.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Был ли вывод обрезан по лимиту.
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+}
 
 /// Максимальное количество строк вывода для `cat`.
 const MAX_CAT_LINES: usize = 500;
@@ -228,12 +299,31 @@ impl Terminal {
     }
 }
 
-/// Выполнить команду терминала относительно рабочего каталога `cwd`.
+/// Выбрать интерпретор для запуска файла: `python3` для `.py`,
+/// `None` — для остальных (прямой запуск файла).
+pub fn interpreter_for(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("py") => Some("python3"),
+        _ => None,
+    }
+}
+
+/// Выполнить команду панели команд относительно рабочего каталога `cwd`.
 ///
 /// Поддерживаемые команды: `help`, `pwd`, `cd <путь>`, `ls [путь]`,
 /// `cat <файл>`, `open <файл>`, `clear`. Все пути рассматриваются как
 /// относительные к `cwd`; абсолютные пути и попытки выхода за пределы
 /// рабочего каталога отклоняются.
+///
+/// Команда `run <файл>` не выполняет процесс синхронно (это блокировало
+/// бы интерфейс): она возвращает запрос асинхронного запуска через
+/// [`CommandOutput::start_run`], который приложение выполняет в рабочем
+/// потоке с поступенным выводом.
 pub fn execute_command(cwd: &Path, input: &str) -> CommandOutput {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -243,7 +333,7 @@ pub fn execute_command(cwd: &Path, input: &str) -> CommandOutput {
     let cmd = parts.next().unwrap_or("");
     match cmd {
         "help" => CommandOutput::ok(
-            "Доступные команды:\n  help        — список команд\n  pwd         — текущий каталог\n  cd <путь>   — сменить каталог\n  ls [путь]   — содержимое каталога\n  cat <файл>  — содержимое файла\n  open <файл> — открыть файл в редакторе\n  run <файл>  — запустить файл (python3 для .py)\n  clear       — очистить терминал"
+            "Доступные команды:\n  help        — список команд\n  pwd         — текущий каталог\n  cd <путь>   — сменить каталог\n  ls [путь]   — содержимое каталога\n  cat <файл>  — содержимое файла\n  open <файл> — открыть файл в редакторе\n  run <файл>  — запустить файл асинхронно (python3 для .py)\n  clear       — очистить панель команд"
                 .to_string(),
         ),
         "pwd" => CommandOutput::ok(cwd.display().to_string()),
@@ -265,6 +355,7 @@ pub fn execute_command(cwd: &Path, input: &str) -> CommandOutput {
                         open_file: None,
                         clear: false,
                         cwd: Some(path),
+                        start_run: None,
                     }
                 }
                 Err(e) => CommandOutput::error(e),
@@ -276,6 +367,7 @@ pub fn execute_command(cwd: &Path, input: &str) -> CommandOutput {
             open_file: None,
             clear: true,
             cwd: None,
+            start_run: None,
         },
         "ls" => {
             let rel = parts.next().unwrap_or(".");
@@ -341,6 +433,7 @@ pub fn execute_command(cwd: &Path, input: &str) -> CommandOutput {
                             open_file: Some(path),
                             clear: false,
                             cwd: None,
+                            start_run: None,
                         }
                     } else {
                         CommandOutput::error(format!("open: {} не является файлом", path.display()))
@@ -358,45 +451,9 @@ pub fn execute_command(cwd: &Path, input: &str) -> CommandOutput {
                     if !path.is_file() {
                         return CommandOutput::error(format!("run: {} не является файлом", path.display()));
                     }
-                    // Выбор интерпретора: python3 для .py, иначе прямой запуск.
-                    let (program, args): (&str, Vec<&str>) = match path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some("py") => ("python3", vec![path.to_str().unwrap_or("")]),
-                        _ => ("", vec![path.to_str().unwrap_or("")]),
-                    };
-                    let output = if program.is_empty() {
-                        std::process::Command::new(&path)
-                            .args(&args[1..])
-                            .output()
-                    } else {
-                        std::process::Command::new(program)
-                            .args(&args)
-                            .output()
-                    };
-                    match output {
-                        Ok(o) => {
-                            let mut out = String::from_utf8_lossy(&o.stdout).to_string();
-                            let err = String::from_utf8_lossy(&o.stderr);
-                            if !err.is_empty() {
-                                out.push_str(&err);
-                            }
-                            if out.is_empty() {
-                                out = format!("(программа завершилась без вывода, exit: {})", o.status.code().unwrap_or(-1));
-                            }
-                            CommandOutput {
-                                text: out,
-                                exit_code: o.status.code(),
-                                open_file: None,
-                                clear: false,
-                                cwd: None,
-                            }
-                        }
-                        Err(e) => CommandOutput::error(format!("run: {e}")),
-                    }
+                    // Асинхронный запуск: сам процесс запускается в рабочем
+                    // потоке приложения (см. app.rs), здесь — только запрос.
+                    CommandOutput::start_run(path)
                 }
                 Err(e) => CommandOutput::error(e),
             }

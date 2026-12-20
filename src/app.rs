@@ -1,8 +1,10 @@
 //! Главное приложение RustStudio на eframe/egui.
 //!
 //! Собирает все панели: меню, обозреватель файлов, редактор с подсветкой,
-//! хлебные крошки, миникарту, панель поиска/замены, терминал, отладчик и
-//! строку состояния. Горячие клавиши обрабатываются здесь.
+//! хлебные крошки, миникарту, панель поиска/замены, панель команд,
+//! панель отладки и строку состояния. Горячие клавиши обрабатываются
+//! здесь. Запуск программ выполняется асинхронно (см. `start_run`),
+//! отладка пока недоступна (см. `debugger_available()`).
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -22,6 +24,14 @@ use crate::theme::Theme;
 
 /// Высота строки в редакторе (шрифт 14pt, моноширинный).
 const ROW_HEIGHT: f32 = 18.0;
+
+/// Реальная отладка доступна ли в этой версии.
+///
+/// Обёртка над константой `debugger::AVAILABLE` (не const, чтобы
+/// условия в UI не сводились к недостижимому коду на этапе компиляции).
+fn debugger_available() -> bool {
+    crate::debugger::AVAILABLE
+}
 
 /// Вычислить character-index под указателем мыши в тексте TextEdit.
 fn char_index_at_pointer(out: &egui::widgets::text_edit::TextEditOutput, mouse: egui::Pos2) -> Option<usize> {
@@ -59,10 +69,15 @@ pub struct RustStudioApp {
     root: PathBuf,
     /// Панель поиска/замены.
     search_panel: SearchPanel,
-    /// Встроенный терминал.
+    /// Встроенная панель команд.
     terminal: Terminal,
-    /// Отладчик.
+    /// Отладчик (пока недоступен — см. `debugger::AVAILABLE`).
     debugger: Debugger,
+    /// Открыт диалог «Сохранить как…».
+    save_as_dialog: Option<SaveAsDialog>,
+    /// Асинхронные запуски программ (терминальная команда `run` и
+    /// кнопка «Запустить»).
+    runs: Vec<RunJob>,
     /// Тема.
     theme: Theme,
     /// Состояние редактора.
@@ -221,6 +236,7 @@ enum PaletteCommand {
     OpenFile,
     Save,
     SaveAll,
+    SaveAs,
     NewFile,
     NewDir,
     Rename,
@@ -246,6 +262,7 @@ impl PaletteCommand {
             PaletteCommand::OpenFile => "Открыть файл (Ctrl+P)",
             PaletteCommand::Save => "Сохранить файл (Ctrl+S)",
             PaletteCommand::SaveAll => "Сохранить все файлы (Ctrl+Alt+S)",
+            PaletteCommand::SaveAs => "Сохранить файл как… (Ctrl+Shift+S)",
             PaletteCommand::NewFile => "Создать новый файл",
             PaletteCommand::NewDir => "Создать новый каталог",
             PaletteCommand::Rename => "Переименовать выбранный элемент",
@@ -258,7 +275,7 @@ impl PaletteCommand {
             PaletteCommand::ToggleTheme => "Переключить тему",
             PaletteCommand::ToggleWrap => "Перенести строки / не переносить",
             PaletteCommand::RefreshTree => "Обновить обозреватель",
-            PaletteCommand::ClearTerminal => "Очистить терминал",
+            PaletteCommand::ClearTerminal => "Очистить историю команд",
             PaletteCommand::ToggleSplit => "Переключить сплит-редактор",
             PaletteCommand::ToggleTasks => "Переключить панель задач",
             PaletteCommand::FormatDocument => "Форматировать документ (Ctrl+Shift+F)",
@@ -351,6 +368,41 @@ pub enum ExplorerAction {
     Rename,
 }
 
+/// Состояние диалога «Сохранить как…».
+#[derive(Clone)]
+pub struct SaveAsDialog {
+    /// Каталог, в котором сейчас выбирается место сохранения.
+    pub dir: PathBuf,
+    /// Введённое имя файла.
+    pub name: String,
+    /// Сообщение (ошибка или подсказка).
+    pub status: String,
+    /// Требуется ли подтверждение перезаписи существующего файла.
+    pub confirming: bool,
+}
+
+/// Асинхронный запуск программы.
+///
+/// Процесс живёт в рабочем потоке; его вывод поступает по каналу и
+/// накапливается в буфере с лимитом. Управление процессом (останов)
+/// доступно из UI через [`RustStudioApp::stop_run`].
+pub struct RunJob {
+    /// Текст команды для отображения (например, `run demo/main.py`).
+    pub command_line: String,
+    /// Процесс (запуск и останов — из UI-потока).
+    pub child: std::process::Child,
+    /// Приём вывода (stdout+stderr) от воркер-потоков процесса.
+    pub rx: std::sync::mpsc::Receiver<String>,
+    /// Буфер вывода с лимитом.
+    pub output: crate::terminal::OutputBuffer,
+    /// Код возврата (None, пока процесс ещё идёт).
+    pub exit_code: Option<i32>,
+    /// Завершился ли процесс.
+    pub finished: bool,
+    /// Остановлен ли процесс кнопкой «Стоп».
+    pub stopped: bool,
+}
+
 impl RustStudioApp {
     /// Создать приложение.
     pub fn new(root: impl Into<PathBuf>, files: Vec<PathBuf>) -> Self {
@@ -369,6 +421,8 @@ impl RustStudioApp {
             search_panel: SearchPanel::new(),
             terminal: Terminal::new(),
             debugger: Debugger::new(),
+            save_as_dialog: None,
+            runs: Vec::new(),
             theme,
             editor_state: EditorState::default(),
             status_messages: VecDeque::new(),
@@ -530,6 +584,7 @@ impl RustStudioApp {
             PaletteCommand::OpenFile,
             PaletteCommand::Save,
             PaletteCommand::SaveAll,
+            PaletteCommand::SaveAs,
             PaletteCommand::NewFile,
             PaletteCommand::NewDir,
             PaletteCommand::Rename,
@@ -568,6 +623,7 @@ impl RustStudioApp {
             }
             PaletteCommand::Save => self.save_active(),
             PaletteCommand::SaveAll => self.save_all(),
+            PaletteCommand::SaveAs => self.start_save_as_dialog(),
             PaletteCommand::NewFile => self.start_new_file(),
             PaletteCommand::NewDir => self.start_new_dir(),
             PaletteCommand::Rename => self.start_rename(),
@@ -858,8 +914,9 @@ impl RustStudioApp {
         }
     }
 
-    /// Запустить активный файл в терминале (python3 для .py, прямой
-    /// запуск для остальных) и вывести результат в историю терминала.
+    /// Запустить активный файл асинхронно (python3 для .py, прямой
+    /// запуск для остальных) — без блокировки интерфейса. Вывод поступает
+    /// поступенно в панель команд, процесс можно остановить кнопкой «Стоп».
     fn run_active_file(&mut self) {
         let Some(doc) = self.documents.get(self.active) else {
             self.push_status("Нет открытого файла для запуска".to_string());
@@ -870,23 +927,261 @@ impl RustStudioApp {
             return;
         };
         let path = path.to_path_buf();
-        let cmd = format!("run {}", path.display());
-        let result = crate::terminal::execute_command(&self.terminal.cwd, &cmd);
-        self.terminal.push_command(
-            cmd.clone(),
-            if result.text.is_empty() {
-                format!("$ {cmd}")
-            } else {
-                format!("$ {cmd}\n{}", result.text)
-            },
-            result.exit_code,
-        );
-        // Открываем терминал, чтобы пользователь увидел результат.
-        self.show_terminal = true;
-        if let Some(code) = result.exit_code {
-            self.push_status(format!("Запуск «{}»: exit {code}", path.display()));
-        } else {
-            self.push_status(format!("Запущено «{}»", path.display()));
+        self.start_run(path);
+    }
+
+    /// Запустить программу в рабочем потоке.
+    ///
+    /// Процесс запускается вне UI-потока: stdout/stderr перехватываются
+    /// потоковыми чтениями и отправляются в UI по каналу, где они
+    /// накапливаются в буфере с лимитом ([`crate::terminal::MAX_RUN_OUTPUT_CHARS`]).
+    /// При ошибке запуска (не найден интерпретор/исполняемый файл) вывод
+    /// фиксируется в истории команд с кодом возврата 1.
+    fn start_run(&mut self, path: PathBuf) {
+        let display = format!("run {}", path.display());
+        let path_display = path.display().to_string();
+        // Рабочие потоки читают вывод процесса и отправляют куски в UI.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let spawn_result = std::thread::spawn(move || -> std::io::Result<std::process::Child> {
+            let mut cmd = match crate::terminal::interpreter_for(&path) {
+                Some(interp) => {
+                    let mut c = std::process::Command::new(interp);
+                    c.arg(&path);
+                    c
+                }
+                None => std::process::Command::new(&path),
+            };
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn()?;
+            let mut pipe_tx = tx.clone();
+            if let Some(mut out) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match std::io::Read::read(&mut out, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                if pipe_tx.send(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            if let Some(mut err) = child.stderr.take() {
+                let err_tx = tx;
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match std::io::Read::read(&mut err, &mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                                if err_tx.send(chunk).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+            Ok(child)
+        })
+        .join();
+
+        match spawn_result {
+            Ok(Ok(child)) => {
+                self.runs.push(RunJob {
+                    command_line: display.clone(),
+                    child,
+                    rx,
+                    output: crate::terminal::OutputBuffer::new(),
+                    exit_code: None,
+                    finished: false,
+                    stopped: false,
+                });
+                // Открываем панель команд, чтобы пользователь увидел вывод.
+                self.show_terminal = true;
+                self.push_status(format!("Запущено «{path_display}»"));
+            }
+            Ok(Err(e)) => {
+                let msg = format!("$ {display}\nзапуск не выполнен: {e}");
+                self.terminal.push_command(display.clone(), msg, Some(1));
+                self.show_terminal = true;
+                self.push_status(format!("Ошибка запуска «{path_display}»: {e}"));
+            }
+            Err(_) => {
+                let msg = format!("$ {display}\nзапуск не выполнен: воркер-поток завершился");
+                self.terminal.push_command(display.clone(), msg, Some(1));
+                self.show_terminal = true;
+                self.push_status(format!("Ошибка запуска «{path_display}»: сбой воркер-потока"));
+            }
+        }
+    }
+
+    /// Собраться с выводом запущенных программ и проверить их завершение.
+    ///
+    /// Зовётся каждым кадром из UI-потока: забирает куски из канала,
+    /// накапливает в буфере и проверяет `try_wait` — при завершении
+    /// процесса фиксирует код возврата.
+    fn poll_runs(&mut self) {
+        for job in self.runs.iter_mut() {
+            // Собираем всё, что пришло из воркер-потоков.
+            loop {
+                match job.rx.try_recv() {
+                    Ok(chunk) => job.output.push_str(&chunk),
+                    Err(_) => break,
+                }
+            }
+            if !job.finished {
+                if let Ok(Some(status)) = job.child.try_wait() {
+                    job.exit_code = status.code();
+                    job.finished = true;
+                    // Собираем оставшийся вывод, пока канал не опустеет.
+                    loop {
+                        match job.rx.try_recv() {
+                            Ok(chunk) => job.output.push_str(&chunk),
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Остановить запущенную программу (кнопка «Стоп»): посылает SIGKILL
+    /// процессу и ждёт его завершения, чтобы не оставлять висящих процессов.
+    fn stop_run(&mut self, idx: usize) {
+        if let Some(job) = self.runs.get_mut(idx) {
+            if !job.finished {
+                let _ = job.child.kill();
+                let _ = job.child.wait();
+                job.exit_code = Some(-1);
+                job.finished = true;
+                job.stopped = true;
+                // Собираем вывод, который «выпал» до остановки.
+                loop {
+                    match job.rx.try_recv() {
+                        Ok(chunk) => job.output.push_str(&chunk),
+                        Err(_) => break,
+                    }
+                }
+                let name = job.command_line.clone();
+                self.push_status(format!("Программа «{name}» остановлена"));
+            }
+        }
+    }
+
+    /// Открыть диалог «Сохранить как…» для активного документа.
+    ///
+    /// Каталог диалога — каталог текущего файла (или корень проекта для
+    /// неспамленного документа); имя предзаполнено текущим именем файла.
+    fn start_save_as_dialog(&mut self) {
+        let doc_path = self.documents.get(self.active).and_then(|d| d.path());
+        let dir = match doc_path {
+            Some(p) => p
+                .parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| self.root.clone()),
+            None => self.root.clone(),
+        };
+        let name = doc_path
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "новый_файл".to_string());
+        self.save_as_dialog = Some(SaveAsDialog {
+            dir,
+            name,
+            status: String::new(),
+            confirming: false,
+        });
+    }
+
+    /// Закрыть диалог «Сохранить как…», не сохраняя ничего.
+    fn close_save_as_dialog(&mut self) {
+        self.save_as_dialog = None;
+    }
+
+    /// Обработать нажатие «Сохранить» в диалоге «Сохранить как…».
+    ///
+    /// При существующем файле переходит в режим подтверждения
+    /// перезаписи. При ошибке проверки ввода документ не трогается —
+    /// диалог остаётся открытым с сообщением об ошибке.
+    fn submit_save_as(&mut self) {
+        let Some(dialog) = self.save_as_dialog.clone() else {
+            return;
+        };
+        if dialog.confirming {
+            let target = match crate::document::save_target_path(&dialog.dir, &dialog.name) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(d) = self.save_as_dialog.as_mut() {
+                        d.status = e;
+                        d.confirming = false;
+                    }
+                    return;
+                }
+            };
+            self.apply_save_as(target);
+            return;
+        }
+        let target = match crate::document::save_target_path(&dialog.dir, &dialog.name) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(d) = self.save_as_dialog.as_mut() {
+                    d.status = e;
+                }
+                return;
+            }
+        };
+        if target.is_dir() {
+            if let Some(d) = self.save_as_dialog.as_mut() {
+                d.status = "Выберите имя файла, а не каталог".to_string();
+            }
+            return;
+        }
+        if target.exists() {
+            // Файл есть — явное подтверждение перезаписи.
+            if let Some(d) = self.save_as_dialog.as_mut() {
+                d.confirming = true;
+                d.status = "Файл существует. Перезаписать?".to_string();
+            }
+            return;
+        }
+        self.apply_save_as(target);
+    }
+
+    /// Сохранить активный документ по новому пути и обновить путь и
+    /// название вкладки.
+    ///
+    /// При ошибке записи (нет прав, диск полон) путь и содержимое
+    /// документа не меняются: документ остаётся открытым с изменениями.
+    fn apply_save_as(&mut self, path: PathBuf) {
+        let Some(doc) = self.documents.get_mut(self.active) else {
+            self.close_save_as_dialog();
+            return;
+        };
+        if self.format_on_save {
+            editor::format_document(doc);
+            doc.mark_dirty();
+        }
+        match doc.save_as(path.clone()) {
+            Ok(()) => {
+                self.close_save_as_dialog();
+                self.refresh_tree();
+                self.push_status(format!("Сохранено как «{}»", path.display()));
+            }
+            Err(e) => {
+                if let Some(d) = self.save_as_dialog.as_mut() {
+                    d.status = format!("Ошибка сохранения: {e}");
+                }
+                self.push_status(format!("Ошибка сохранения как «{}»: {e}", path.display()));
+            }
         }
     }
 
@@ -1210,6 +1505,8 @@ impl eframe::App for RustStudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
         // Обрабатываем горячие клавиши.
         self.handle_shortcuts(ctx);
+        // Собираем вывод и проверяем завершение запущенных программ.
+        self.poll_runs();
         // Автосохранение (периодическое).
         self.tick_autosave();
 
@@ -1241,16 +1538,16 @@ impl eframe::App for RustStudioApp {
                     self.show_search = !self.show_search;
                 }
                 resp.on_hover_text("Поиск и замена (Ctrl+F / Ctrl+H)");
-                let resp = ui.button("Терминал");
+                let resp = ui.button("Команды");
                 if resp.clicked() {
                     self.show_terminal = !self.show_terminal;
                 }
-                resp.on_hover_text("Встроенный терминал");
+                resp.on_hover_text("Панель встроенных команд (не полноценный терминал)");
                 let resp = ui.button("Отладка");
                 if resp.clicked() {
                     self.show_debugger = !self.show_debugger;
                 }
-                resp.on_hover_text("Панель отладчика (F5 — шаг, F10 — следующий шаг)");
+                resp.on_hover_text("Панель отладчика (реальная отладка пока недоступна)");
                 let resp = ui.button("Тема");
                 if resp.clicked() {
                     self.theme = if self.theme == Theme::default() {
@@ -1281,7 +1578,7 @@ impl eframe::App for RustStudioApp {
                 if resp.clicked() {
                     self.run_active_file();
                 }
-                resp.on_hover_text("Запустить активный файл в терминале");
+                resp.on_hover_text("Запустить активный файл (асинхронно, без блокировки IDE)");
                 let resp = ui.button("Обновить");
                 if resp.clicked() {
                     self.refresh_tree();
@@ -1399,9 +1696,9 @@ impl eframe::App for RustStudioApp {
                 let resp = ui.button("Авт.скр.");
                 if resp.clicked() {
                     self.terminal_autoscroll = !self.terminal_autoscroll;
-                    self.push_status(format!("Авто-прокрутка терминала: {}", self.terminal_autoscroll));
+                    self.push_status(format!("Авто-прокрутка панели команд: {}", self.terminal_autoscroll));
                 }
-                resp.on_hover_text("Авто-прокрутка терминала к новым строкам (по умолчанию включена)");
+                resp.on_hover_text("Авто-прокрутка панели команд к новым строкам (по умолчанию включена)");
                 let resp = ui.button("Чтение");
                 if resp.clicked() {
                     let new_read_only = if let Some(doc) = self.documents.get_mut(self.active) {
@@ -1445,22 +1742,22 @@ impl eframe::App for RustStudioApp {
                             self.terminal_search_query.clear();
                             self.terminal_search_index = 0;
                         }
-                        self.push_status(format!("Поиск по истории терминала: {}", self.terminal_search));
+                        self.push_status(format!("Поиск по истории команд: {}", self.terminal_search));
                     } else {
-                        self.push_status(format!("Сначала откройте терминал"));
+                        self.push_status(format!("Сначала откройте панель команд"));
                     }
                 }
-                resp.on_hover_text("Поиск по истории команд терминала (Ctrl+R)");
+                resp.on_hover_text("Поиск по истории команд (Ctrl+R)");
                 let resp = ui.button("Очистить");
                 if resp.clicked() {
                     if self.show_terminal {
                         self.terminal.clear();
-                        self.push_status("История терминала очищена".to_string());
+                        self.push_status("История команд очищена".to_string());
                     } else {
-                        self.push_status("Сначала откройте терминал".to_string());
+                        self.push_status("Сначала откройте панель команд".to_string());
                     }
                 }
-                resp.on_hover_text("Очистить историю команд терминала");
+                resp.on_hover_text("Очистить историю команд");
                 let resp = ui.button("По проекту");
                 if resp.clicked() {
                     self.search_project_mode = !self.search_project_mode;
@@ -1689,9 +1986,9 @@ impl eframe::App for RustStudioApp {
                 resp.on_hover_text("Дублировать активную вкладку");
                 let resp = ui.button("Сохр.к.");
                 if resp.clicked() {
-                    self.push_status("Сохранить как…".to_string());
+                    self.start_save_as_dialog();
                 }
-                resp.on_hover_text("Сохранить активный файл как (Ctrl+Shift+S)");
+                resp.on_hover_text("Сохранить активный файл как (Ctrl+Shift+S) — диалог выбора файла");
                 if ui.button("+Ш").clicked() {
                     self.font_size = (self.font_size + 1.0).min(28.0);
                     self.persist_settings();
@@ -2428,6 +2725,108 @@ impl eframe::App for RustStudioApp {
             self.explorer_prompt = None;
         }
 
+        // ---- Диалог «Сохранить как…» (Ctrl+Shift+S) ----
+        if let Some(dialog) = self.save_as_dialog.clone() {
+            let mut name = dialog.name.clone();
+            let mut status = dialog.status.clone();
+            let mut confirmed = false;
+            let mut cancel = false;
+            egui::Window::new("Сохранить как…")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Каталог:");
+                    ui.monospace(dialog.dir.display().to_string());
+                    ui.separator();
+                    // Просмотр каталога: клик по каталогу — перейти в него.
+                    let has_parent = dialog
+                        .dir
+                        .parent()
+                        .map(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(false);
+                    if has_parent && ui.selectable_label(false, ".. (вверх)").clicked() {
+                        if let Some(parent) = dialog.dir.parent() {
+                            if let Some(d) = self.save_as_dialog.as_mut() {
+                                d.dir = parent.to_path_buf();
+                                d.confirming = false;
+                                d.status.clear();
+                            }
+                        }
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            if let Ok(entries) = std::fs::read_dir(&dialog.dir) {
+                                let mut dirs: Vec<String> = Vec::new();
+                                let mut files: Vec<String> = Vec::new();
+                                for entry in entries.flatten() {
+                                    let name = entry.file_name().to_string_lossy().into_owned();
+                                    if entry.path().is_dir() {
+                                        dirs.push(name);
+                                    } else {
+                                        files.push(name);
+                                    }
+                                }
+                                dirs.sort();
+                                files.sort();
+                                for name in dirs {
+                                    if ui.selectable_label(false, format!("{name}/")).clicked() {
+                                        let target = dialog.dir.join(&name);
+                                        if let Some(d) = self.save_as_dialog.as_mut() {
+                                            d.dir = target;
+                                            d.confirming = false;
+                                            d.status.clear();
+                                        }
+                                    }
+                                }
+                                for name in files {
+                                    let _ = ui.selectable_label(false, name);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.label("Имя файла:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut name)
+                            .desired_width(280.0),
+                    );
+                    if !status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(status.clone())
+                                .small()
+                                .color(self.theme.error),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if dialog.confirming {
+                            if ui.button("Да, перезаписать").clicked() {
+                                confirmed = true;
+                            }
+                            if ui.button("Нет").clicked() {
+                                cancel = true;
+                            }
+                        } else {
+                            if ui.button("Сохранить").clicked() {
+                                confirmed = true;
+                            }
+                            if ui.button("Отмена").clicked() {
+                                cancel = true;
+                            }
+                        }
+                    });
+                });
+            if confirmed {
+                self.submit_save_as();
+            }
+            if cancel {
+                self.close_save_as_dialog();
+                self.push_status("Сохранение отменено".to_string());
+            }
+            // Подсинхронизируем введённое имя обратно в состояние диалога.
+            if let Some(d) = self.save_as_dialog.as_mut() {
+                d.name = name;
+            }
+        }
+
         // ---- Окно «Перейти к строке» (Ctrl+G) ----
         if self.show_goto {
             let mut open = self.show_goto;
@@ -2618,21 +3017,21 @@ impl eframe::App for RustStudioApp {
             self.completion_open = open;
         }
 
-        // ---- Терминал ----
+        // ---- Панель команд ----
         if self.show_terminal {
             egui::TopBottomPanel::bottom("terminal")
                 .resizable(true)
                 .default_height(180.0)
                 .show(ctx, |ui| {
-                    ui.heading("Терминал");
+                    ui.heading("Панель команд");
                     // Кнопка очистки истории команд.
                     let resp = ui.small_button("Очистить");
                     if resp.clicked() {
                         self.terminal.history.clear();
                         self.terminal.history_pos = 0;
-                        self.push_status("История терминала очищена".to_string());
+                        self.push_status("История команд очищена".to_string());
                     }
-                    resp.on_hover_text("Очистить историю команд терминала");
+                    resp.on_hover_text("Очистить историю команд");
                     ui.separator();
                     self.render_terminal(ui);
                 });
@@ -2722,7 +3121,7 @@ impl eframe::App for RustStudioApp {
                 let accent = self.theme.accent;
                 let active_bg = accent.linear_multiply(0.2);
                 let resp = ui.button(
-                    egui::RichText::new("Терм")
+                    egui::RichText::new("Кмд")
                         .small()
                         .color(if self.show_terminal { accent } else { text_color }),
                 );
@@ -2731,7 +3130,7 @@ impl eframe::App for RustStudioApp {
                 }
                                 if self.show_terminal {
                     ui.painter().rect_filled(resp.rect, 0.0, active_bg);
-                }resp.on_hover_text("Переключить терминал");
+                }resp.on_hover_text("Переключить панель команд");
 
                 let resp = ui.button(
                     egui::RichText::new("Отл")
@@ -2817,6 +3216,16 @@ impl eframe::App for RustStudioApp {
                     self.save_all();
                 }
                 resp.on_hover_text("Сохранить все открытые файлы (Ctrl+Alt+S)");
+                // Кнопка «Сохранить как» — диалог выбора файла.
+                let resp = ui.button(
+                    egui::RichText::new("Сохр-как")
+                        .small()
+                        .color(text_color),
+                );
+                if resp.clicked() {
+                    self.start_save_as_dialog();
+                }
+                resp.on_hover_text("Сохранить активный файл по другому пути (Ctrl+Shift+S)");
 
             });
         });
@@ -2836,12 +3245,12 @@ impl RustStudioApp {
         if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::S) {
             self.save_all();
         }
-        // Ctrl+Shift+S — сохранить как (запрос пути).
+        // Ctrl+Shift+S — сохранить как (диалог выбора файла).
         if input.modifiers.ctrl
             && input.modifiers.shift
             && input.key_pressed(egui::Key::S)
         {
-            self.push_status("Сохранить как…".to_string());
+            self.start_save_as_dialog();
         }
         // F2 — режим переименования.
         if input.key_pressed(egui::Key::F2) {
@@ -3090,30 +3499,41 @@ impl RustStudioApp {
         if input.modifiers.ctrl && input.key_pressed(egui::Key::Space) {
             self.run_completion();
         }
-        // F5 — запуск отладки.
+        // F5 / Shift+F5 — запуск / останов отладки.
+        // Пока реальная отладка не реализована (см. debugger::AVAILABLE),
+        // эти клавиши не управляют процессом — показываем явное сообщение.
         if input.key_pressed(egui::Key::F5) {
-            self.debugger.start();
-            self.push_status("Запуск отладки".to_string());
+            if debugger_available() {
+                self.debugger.start();
+                self.push_status("Запуск отладки".to_string());
+            } else {
+                self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            }
         }
-        // Shift+F5 — останов.
         if input.modifiers.shift && input.key_pressed(egui::Key::F5) {
-            self.debugger.stop();
-            self.push_status("Остановка отладки".to_string());
+            if debugger_available() {
+                self.debugger.stop();
+                self.push_status("Остановка отладки".to_string());
+            } else {
+                self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            }
         }
         // F10 — шаг.
         if input.key_pressed(egui::Key::F10) {
-            self.debugger.step_over();
+            if !debugger_available() {
+                self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            }
         }
         // F9 — продолжить выполнение.
         if input.key_pressed(egui::Key::F9) {
-            self.debugger.continue_run();
+            if !debugger_available() {
+                self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
+            }
         }
         // F11 / Shift+F11 — шаг внутрь / из.
         if input.key_pressed(egui::Key::F11) {
-            if input.modifiers.shift {
-                self.debugger.step_out();
-            } else {
-                self.debugger.step_into();
+            if !debugger_available() {
+                self.push_status(crate::debugger::UNAVAILABLE_MESSAGE.to_string());
             }
         }
         // Ctrl+Shift+[ / ] — свернуть/развернуть блок в строке курсора.
@@ -3372,7 +3792,7 @@ impl RustStudioApp {
                     if ui.button("Открыть").clicked() {
                         dir_action = Some(ExplorerMenuAction::Open);
                     }
-                    if ui.button("Открыть в терминале").clicked() {
+                    if ui.button("Открыть в панели команд").clicked() {
                         dir_action = Some(ExplorerMenuAction::OpenInTerminal);
                     }
                     if ui.button("Скопировать путь").clicked() {
@@ -3429,7 +3849,7 @@ impl RustStudioApp {
                     if ui.button("Открыть").clicked() {
                         menu_action = Some(ExplorerMenuAction::Open);
                     }
-                    if ui.button("Открыть в терминале").clicked() {
+                    if ui.button("Открыть в панели команд").clicked() {
                         menu_action = Some(ExplorerMenuAction::OpenInTerminal);
                     }
                     if ui.button("Скопировать путь").clicked() {
@@ -3492,7 +3912,7 @@ impl RustStudioApp {
                 self.show_terminal = true;
                 self.terminal.clear();
                 self.push_status(format!(
-                    "Терминал: {}",
+                    "Панель команд: {}",
                     target.display()
                 ));
             }
@@ -4906,6 +5326,9 @@ impl RustStudioApp {
                     }
                 }
             });
+        // Запущенные программы: вывод поступает поступально, есть кнопка
+        // останова. Завершённые запуски остаются в списке до очистки.
+        self.render_runs(ui);
         ui.separator();
         // Поиск по истории команд (Ctrl+R) — панель с запросом и результатами.
         if self.terminal_search {
@@ -4984,7 +5407,7 @@ impl RustStudioApp {
             }
             if !text.is_empty() {
                 ui.ctx().copy_text(text);
-                self.push_status("Текст терминала скопирован в буфер обмена".to_string());
+                self.push_status("Текст панели команд скопирован в буфер обмена".to_string());
             }
         }
         // Ctrl+Shift+V — вставить текст из буфера обмена в ввод терминала.
@@ -5000,6 +5423,14 @@ impl RustStudioApp {
         if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let cmd = self.terminal.input.clone();
             let result = crate::terminal::execute_command(&self.terminal.cwd, &cmd);
+            if let Some(path) = result.start_run {
+                // Асинхронный запуск: фиксируем команду в истории, а сам
+                // процесс стартует в рабочем потоке (см. start_run).
+                self.terminal.push_command(cmd.clone(), format!("$ {cmd}"), None);
+                self.start_run(path);
+                self.terminal.clear();
+                return;
+            }
             self.terminal.push_command(
                 cmd.clone(),
                 if result.text.is_empty() {
@@ -5025,6 +5456,82 @@ impl RustStudioApp {
                 self.terminal.history.clear();
             }
             self.terminal.clear();
+        }
+    }
+
+    /// Отрисовать блок запущенных программ: поступающий вывод и кнопка
+    /// останова. Пока процесс идёт — кнопка «Стоп» доступна; после
+    /// завершения показывается код возврата.
+    fn render_runs(&mut self, ui: &mut egui::Ui) {
+        if self.runs.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.label(
+            egui::RichText::new("Запуски (асинхронные, вывод поступает по частям)")
+                .small()
+                .color(self.theme.hint),
+        );
+        let mut to_remove: Option<usize> = None;
+        let mut to_stop: Option<usize> = None;
+        for i in 0..self.runs.len() {
+            // Клонируем данные, чтобы рендерит без заимствования self.
+            let command_line = self.runs[i].command_line.clone();
+            let finished = self.runs[i].finished;
+            let stopped = self.runs[i].stopped;
+            let exit_code = self.runs[i].exit_code;
+            let output_text = self.runs[i].output.text().to_string();
+            let truncated = self.runs[i].output.is_truncated();
+            ui.horizontal(|ui| {
+                ui.monospace(command_line.clone());
+                if finished {
+                    let label = match exit_code {
+                        Some(code) if stopped => format!("остановлен (exit {code})"),
+                        Some(code) => format!("завершён (exit {code})"),
+                        None => "завершён".to_string(),
+                    };
+                    ui.label(
+                        egui::RichText::new(label)
+                            .small()
+                            .color(self.theme.hint),
+                    );
+                    if ui.small_button("Убрать").clicked() {
+                        to_remove = Some(i);
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("выполняется…")
+                            .small()
+                            .color(self.theme.accent),
+                    );
+                    if ui.small_button("Стоп").clicked() {
+                        to_stop = Some(i);
+                    }
+                }
+            });
+            if !output_text.is_empty() {
+                egui::ScrollArea::vertical()
+                    .max_height(100.0)
+                    .show(ui, |ui| {
+                        ui.monospace(output_text.clone());
+                    });
+            }
+            if truncated {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "… вывод обрезан по лимиту ({} символов) …",
+                        crate::terminal::MAX_RUN_OUTPUT_CHARS
+                    ))
+                    .small()
+                    .color(self.theme.warning),
+                );
+            }
+        }
+        if let Some(i) = to_stop {
+            self.stop_run(i);
+        }
+        if let Some(i) = to_remove {
+            self.runs.remove(i);
         }
     }
 
@@ -5090,7 +5597,45 @@ impl RustStudioApp {
     }
 
     /// Отрисовать панель отладки.
+    ///
+    /// Пока реальная отладка не реализована (см. `debugger::AVAILABLE`),
+    /// показывается явное сообщение, а все действия отключаются — чтобы
+    /// не давать пользователю запуска и шага «отладки», которая ничего
+    /// не отлаживает.
     fn render_debugger(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new(crate::debugger::UNAVAILABLE_MESSAGE)
+                .small()
+                .color(self.theme.warning),
+        );
+        if !debugger_available() {
+            ui.label(
+                egui::RichText::new("План подключения реального Python-отладчика — в README")
+                    .small()
+                    .color(self.theme.hint),
+            );
+            // Все действия отключены: у отладки нет реального процесса.
+            ui.horizontal(|ui| {
+                ui.add_enabled(false, ui.button("Запустить"));
+                ui.add_enabled(false, ui.button("Продолжить"));
+                ui.add_enabled(false, ui.button("Шаг"));
+                ui.add_enabled(false, ui.button("Внутрь"));
+                ui.add_enabled(false, ui.button("Из"));
+                ui.add_enabled(false, ui.button("Стоп"));
+            });
+            ui.add_enabled(false, ui.button("Точку останова"));
+            ui.horizontal(|ui| {
+                ui.add_enabled(false, ui.button("Очистить точки останова"));
+            });
+            return;
+        }
+        // Реальная отладка доступна — показываем контролы управления.
+        self.render_debugger_controls(ui);
+    }
+
+    /// Контролы отладки (запуск, шаги, переменные, точки останова).
+    /// Зовётся только при `debugger_available()`.
+    fn render_debugger_controls(&mut self, ui: &mut egui::Ui) {
         // Информация о текущей строке активного файла для точки останова.
         let bp_info = self.active_doc().and_then(|doc| {
             let path = doc.path()?;
@@ -5235,5 +5780,20 @@ fn file_icon(path: &std::path::Path) -> &'static str {
         Some("txt") => "📄",
         Some("png") | Some("jpg") | Some("jpeg") | Some("gif") | Some("svg") => "🖼️",
         _ => "📄",
+    }
+}
+
+/// Завершение работы приложения: корректно доводим до конца (или
+/// останавливаем) все запущенные программы, чтобы не оставлять висящих
+/// дочерних процессов.
+impl Drop for RustStudioApp {
+    fn drop(&mut self) {
+        for job in self.runs.iter_mut() {
+            if !job.finished {
+                let _ = job.child.kill();
+                let _ = job.child.wait();
+                job.finished = true;
+            }
+        }
     }
 }

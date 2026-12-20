@@ -1219,19 +1219,125 @@ fn test_terminal_command_completions() {
 fn test_terminal_run_command() {
     let root = std::env::temp_dir().join("rs_run_cmd");
     std::fs::create_dir_all(&root).unwrap();
-    // Файл без расширения — прямой запуск должен завершиться ошибкой
-    // запуска (исполняемый не существует), но команда должна быть распознана.
     let py = root.join("hello.py");
     std::fs::write(&py, "print('hello from test')\n").unwrap();
+    // Запуск не выполняется синхронно — выполняется асинхронный запрос
+    // со сложным путем, без блокирующего выполнения.
     let out = terminal::execute_command(&root, "run hello.py");
-    assert!(out.text.contains("hello from test"));
+    assert_eq!(out.start_run, Some(py.clone()));
+    assert!(out.text.is_empty());
+    assert!(out.exit_code.is_none());
     // run без аргумента — ошибка.
     let err = terminal::execute_command(&root, "run");
     assert!(err.exit_code.is_some());
+    assert!(err.start_run.is_none());
     // Несуществующий файл — ошибка.
     let err2 = terminal::execute_command(&root, "run nope.py");
     assert!(err2.exit_code.is_some());
+    // Абсолютный путь — отклонён (не может выйти за корень).
+    let err3 = terminal::execute_command(&root, "run /etc/passwd");
+    assert!(err3.exit_code.is_some());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_output_buffer_limits_storage() {
+    // Лимит хранения: больше MAX_RUN_OUTPUT_CHARS — обрезка.
+    let mut buf = terminal::OutputBuffer::new();
+    let chunk = "x".repeat(1000);
+    while buf.text().chars().count() < terminal::MAX_RUN_OUTPUT_CHARS {
+        buf.push_str(&chunk);
+    }
+    assert!(buf.text().chars().count() <= terminal::MAX_RUN_OUTPUT_CHARS);
+    assert!(buf.is_truncated());
+    // Дополнительный кусок не расширяет буфер за лимит.
+    let len = buf.text().chars().count();
+    buf.push_str(&chunk);
+    assert_eq!(buf.text().chars().count(), len);
+    assert!(buf.is_truncated());
+}
+
+#[test]
+fn test_interpreter_selection() {
+    let py = std::path::Path::new("demo/main.py");
+    assert_eq!(terminal::interpreter_for(py), Some("python3"));
+    let sh = std::path::Path::new("script.sh");
+    assert_eq!(terminal::interpreter_for(sh), None);
+    let noext = std::path::Path::new("binary");
+    assert_eq!(terminal::interpreter_for(noext), None);
+    // Расширение с большим регистром тоже распознаётся.
+    let py_upper = std::path::Path::new("main.PY");
+    assert_eq!(terminal::interpreter_for(py_upper), Some("python3"));
+}
+
+#[test]
+fn test_debugger_marked_unavailable() {
+    // Реальная отладка пока не подключена — UI должен это отражать.
+    assert!(!crate::debugger::AVAILABLE);
+    assert!(!crate::debugger::UNAVAILABLE_MESSAGE.is_empty());
+}
+
+#[test]
+fn test_save_as_updates_path_and_clears_dirty() {
+    let dir = std::env::temp_dir().join("rs_save_as");
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("new_name.py");
+    let _ = std::fs::remove_file(&target);
+    let mut doc = Document::from_text("print('hi')\n".to_string());
+    doc.insert_text(0, "# edited");
+    assert!(doc.is_dirty());
+    assert!(doc.path().is_none());
+    // Сохранение по новому пути: файл создан, путь обновлён, dirty сброшен.
+    doc.save_as(&target).unwrap();
+    assert_eq!(doc.path(), Some(target.as_path()));
+    assert!(!doc.is_dirty());
+    let on_disk = std::fs::read_to_string(&target).unwrap();
+    assert!(on_disk.contains("print('hi')"));
+    // Перезапись существующего файла — данные обновляются.
+    doc.insert_text(0, "# v2");
+    doc.save_as(&target).unwrap();
+    let on_disk = std::fs::read_to_string(&target).unwrap();
+    assert!(on_disk.contains("# v2"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_save_as_failure_keeps_document() {
+    let dir = std::env::temp_dir().join("rs_save_as_fail");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Несуществующий подкаталог — запись должна провалиться.
+    let bad = dir.join("no_such_dir").join("f.py");
+    let mut doc = Document::from_text("keep me\n".to_string());
+    doc.insert_text(0, "# dirty");
+    let err = doc.save_as(&bad).unwrap_err();
+    // При ошибке документ не трогается: содержимое, dirty и отсутствие
+    // пути сохраняются.
+    assert!(doc.path().is_none());
+    assert!(doc.is_dirty());
+    assert!(doc.text().contains("# dirty"));
+    assert!(!err.to_string().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_save_target_path_validation() {
+    use std::path::Path;
+    let dir = Path::new("/tmp/rs_target");
+    // Корректное имя.
+    let ok = crate::document::save_target_path(dir, "main.py").unwrap();
+    assert_eq!(ok, dir.join("main.py"));
+    // Имя с пробелами по краям — обрезается.
+    let ok2 = crate::document::save_target_path(dir, "  file.txt  ").unwrap();
+    assert_eq!(ok2, dir.join("file.txt"));
+    // Пустое имя — ошибка.
+    assert!(crate::document::save_target_path(dir, "").is_err());
+    assert!(crate::document::save_target_path(dir, "   ").is_err());
+    // Разделители в имени — ошибка.
+    assert!(crate::document::save_target_path(dir, "a/b.py").is_err());
+    assert!(crate::document::save_target_path(dir, "a\\b.py").is_err());
+    // Точки обхождения — ошибка.
+    assert!(crate::document::save_target_path(dir, "..").is_err());
+    assert!(crate::document::save_target_path(dir, ".").is_err());
 }
 
 #[test]
