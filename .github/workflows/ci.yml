@@ -22,7 +22,33 @@ jobs:
             libxkbcommon-dev libssl-dev
 
       - name: Build
-        run: cargo build --verbose
+        run: |
+          cargo build --verbose 2>&1 | tee /tmp/ci_build.log
+          test ${PIPESTATUS[0]} -eq 0
 
       - name: Test
-        run: cargo test --verbose
+        if: success()
+        run: |
+          cargo test --verbose 2>&1 | tee /tmp/ci_test.log
+          test ${PIPESTATUS[0]} -eq 0
+
+      # Сохраняем логи в артефакт и в step summary — для диагностики.
+      - name: Save logs
+        if: always()
+        run: |
+          mkdir -p logs
+          if [ -f /tmp/ci_build.log ]; then cp /tmp/ci_build.log logs/build.log; fi
+          if [ -f /tmp/ci_test.log ]; then cp /tmp/ci_test.log logs/test.log; fi
+          if [ -f logs/build.log ]; then
+            { echo '```'; tail -n 200 logs/build.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f logs/test.log ]; then
+            { echo '```'; tail -n 200 logs/test.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs
+          path: logs/
