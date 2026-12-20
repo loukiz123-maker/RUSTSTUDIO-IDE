@@ -91,6 +91,8 @@ pub struct RustStudioApp {
     show_search: bool,
     /// Показывать ли терминал.
     show_terminal: bool,
+    /// Активная вкладка нижней панели: команды или вывод.
+    bottom_tab: BottomTab,
     /// Режим поиска по истории команд терминала (Ctrl+R).
     terminal_search: bool,
     /// Запрос в режиме поиска истории.
@@ -249,6 +251,16 @@ pub struct RustStudioApp {
     /// Ориентация сплита: true — вертикальный (панели сверху/снизу),
     /// false — горизонтальный (панели слева/справа, по умолчанию).
     split_vertical: bool,
+}
+
+/// Вкладка нижней панели: встроенная панель команд или панель вывода
+/// запущенных программ (разделение команд и вывода, как в IDE).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BottomTab {
+    /// Встроенная панель команд (история + ввод, не полноценный терминал).
+    Commands,
+    /// Панель вывода запущенных программ.
+    Output,
 }
 
 /// Команда палитры команд (Ctrl+Shift+P).
@@ -495,6 +507,7 @@ impl RustStudioApp {
             status_messages: VecDeque::new(),
             show_search: false,
             show_terminal: false,
+            bottom_tab: BottomTab::Commands,
             terminal_search: false,
             terminal_search_query: String::new(),
             terminal_search_index: 0,
@@ -1256,8 +1269,10 @@ impl RustStudioApp {
                     finished: false,
                     stopped: false,
                 });
-                // Открываем панель команд, чтобы пользователь увидел вывод.
+                // Открываем нижнюю панель и переключаемся на вкладку
+                // «Вывод», чтобы пользователь сразу видел поступающий вывод.
                 self.show_terminal = true;
+                self.bottom_tab = BottomTab::Output;
                 self.push_status(format!("Запущено «{path_display}»"));
             }
             Ok(Err(e)) => {
@@ -2514,6 +2529,11 @@ impl eframe::App for RustStudioApp {
                         self.terminal.clear();
                         self.push_status("Вывод очищен".to_string());
                     }
+                    if ui.button("Панель вывода").clicked() {
+                        self.show_terminal = true;
+                        self.bottom_tab = BottomTab::Output;
+                        self.push_status("Открыта панель вывода".to_string());
+                    }
                     if ui.button("Автосохранение").clicked() {
                         self.autosave = !self.autosave;
                         self.push_status(format!("Автосохранение: {}", self.autosave));
@@ -3757,17 +3777,56 @@ impl eframe::App for RustStudioApp {
                 .resizable(true)
                 .default_height(180.0)
                 .show(ctx, |ui| {
-                    ui.heading("Панель команд");
-                    // Кнопка очистки истории команд.
-                    let resp = ui.small_button("Очистить");
-                    if resp.clicked() {
-                        self.terminal.history.clear();
-                        self.terminal.history_pos = 0;
-                        self.push_status("История команд очищена".to_string());
-                    }
-                    resp.on_hover_text("Очистить историю команд");
+                    // Вкладки нижней панели: встроенная панель команд и
+                    // панель вывода запущенных программ (разделение команд
+                    // и вывода, как в IDE; панель команд — не терминал).
+                    ui.horizontal(|ui| {
+                        let cmd_active = self.bottom_tab == BottomTab::Commands;
+                        if ui.selectable_label(cmd_active, "Команды").clicked() {
+                            self.bottom_tab = BottomTab::Commands;
+                        }
+                        let out_active = self.bottom_tab == BottomTab::Output;
+                        if ui.selectable_label(out_active, "Вывод").clicked() {
+                            self.bottom_tab = BottomTab::Output;
+                        }
+                        ui.add_space(4.0);
+                        // Кнопка очистки истории команд (только вкладка команд).
+                        if cmd_active {
+                            let resp = ui.small_button("Очистить");
+                            if resp.clicked() {
+                                self.terminal.history.clear();
+                                self.terminal.history_pos = 0;
+                                self.push_status("История команд очищена".to_string());
+                            }
+                            resp.on_hover_text("Очистить историю команд");
+                        }
+                        // Переключатель на вкладку вывода из команд.
+                        if cmd_active && !self.runs.is_empty() {
+                            ui.add_space(4.0);
+                            if ui.small_button("▶ Вывод").clicked() {
+                                self.bottom_tab = BottomTab::Output;
+                            }
+                        }
+                    });
                     ui.separator();
-                    self.render_terminal(ui);
+                    match self.bottom_tab {
+                        BottomTab::Commands => {
+                            ui.heading("Панель команд");
+                            self.render_terminal(ui);
+                        }
+                        BottomTab::Output => {
+                            ui.heading("Вывод запущенных программ");
+                            if self.runs.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Запусков пока нет — запустите файл (F5 / кнопка «Запустить»)")
+                                        .small()
+                                        .color(self.theme.hint),
+                                );
+                            } else {
+                                self.render_runs(ui, f32::INFINITY);
+                            }
+                        }
+                    }
                 });
         }
 
@@ -6188,7 +6247,7 @@ impl RustStudioApp {
             });
         // Запущенные программы: вывод поступает поступально, есть кнопка
         // останова. Завершённые запуски остаются в списке до очистки.
-        self.render_runs(ui);
+        self.render_runs(ui, 100.0);
         ui.separator();
         // Поиск по истории команд (Ctrl+R) — панель с запросом и результатами.
         if self.terminal_search {
@@ -6322,7 +6381,7 @@ impl RustStudioApp {
     /// Отрисовать блок запущенных программ: поступающий вывод и кнопка
     /// останова. Пока процесс идёт — кнопка «Стоп» доступна; после
     /// завершения показывается код возврата.
-    fn render_runs(&mut self, ui: &mut egui::Ui) {
+    fn render_runs(&mut self, ui: &mut egui::Ui, output_height: f32) {
         if self.runs.is_empty() {
             return;
         }
@@ -6371,7 +6430,7 @@ impl RustStudioApp {
             });
             if !output_text.is_empty() {
                 egui::ScrollArea::vertical()
-                    .max_height(100.0)
+                    .max_height(output_height)
                     .show(ui, |ui| {
                         ui.monospace(output_text.clone());
                     });
