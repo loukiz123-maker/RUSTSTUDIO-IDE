@@ -1245,13 +1245,17 @@ fn test_output_buffer_limits_storage() {
     // Лимит хранения: больше MAX_RUN_OUTPUT_CHARS — обрезка.
     let mut buf = terminal::OutputBuffer::new();
     let chunk = "x".repeat(1000);
+    // Набираем до ровного лимита (100 кусков по 1000 символов).
     while buf.text().chars().count() < terminal::MAX_RUN_OUTPUT_CHARS {
         buf.push_str(&chunk);
     }
-    assert!(buf.text().chars().count() <= terminal::MAX_RUN_OUTPUT_CHARS);
+    assert_eq!(buf.text().chars().count(), terminal::MAX_RUN_OUTPUT_CHARS);
+    assert!(!buf.is_truncated());
+    // Следующий кусок превышает лимит — буфер обрезается и фиксируется.
+    buf.push_str(&chunk);
     assert!(buf.is_truncated());
-    // Дополнительный кусок не расширяет буфер за лимит.
     let len = buf.text().chars().count();
+    // Дополнительный кусок не расширяет буфер за лимит.
     buf.push_str(&chunk);
     assert_eq!(buf.text().chars().count(), len);
     assert!(buf.is_truncated());
