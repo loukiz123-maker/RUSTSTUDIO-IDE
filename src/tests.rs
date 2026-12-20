@@ -1654,9 +1654,11 @@ fn test_pdb_parse_locals_nested_structures() {
 
 #[test]
 fn test_pdb_parse_locals_quoted_and_escaped() {
-    let text = "{'name': 'O'Brien', 'path': '/tmp/a.py', 'esc': 'line\\nbreak'}";
+    // Реалистичное представление Python: апостроф внутри строки задаётся
+    // двойными кавычками, экранированные символы остаются как \\n.
+    let text = "{'name': \"O'Brien\", 'path': '/tmp/a.py', 'esc': 'line\\nbreak'}";
     let vars = crate::pdb::parse_locals(text);
-    assert_eq!(vars.get("name").map(|s| s.as_str()), Some("'O'Brien'"));
+    assert_eq!(vars.get("name").map(|s| s.as_str()), Some("\"O'Brien\""));
     assert_eq!(vars.get("path").map(|s| s.as_str()), Some("'/tmp/a.py'"));
     // Экранированный символ не путает парсер.
     assert!(vars.contains_key("esc"));
