@@ -132,6 +132,10 @@ pub struct RustStudioApp {
     word_wrap: bool,
     /// Размер шрифта редактора (масштаб Ctrl+= / Ctrl+-).
     font_size: f32,
+    /// Масштаб интерфейса (множитель для шрифтов меню, панелей, кнопок).
+    /// 1.0 — стандартный размер; применяется к шрифтам всего UI, а не
+    /// только редактора (в отличие от `font_size`).
+    ui_scale: f32,
     /// Выбранный в обозревателе путь (для удаления/переименования).
     selected_path: Option<std::path::PathBuf>,
     /// Запрос создания/переименования (окно ввода пути).
@@ -347,6 +351,8 @@ pub struct Settings {
     pub light_theme: bool,
     /// Размер шрифта редактора.
     pub font_size: f32,
+    /// Масштаб интерфейса (шрифты меню, панелей, кнопок).
+    pub ui_scale: f32,
     /// Перенос строк.
     pub word_wrap: bool,
     /// Недавние проекты (корневые каталоги) для стартового экрана.
@@ -358,6 +364,7 @@ impl Default for Settings {
         Settings {
             light_theme: false,
             font_size: 14.0,
+            ui_scale: 1.0,
             word_wrap: false,
             recent_projects: Vec::new(),
         }
@@ -507,6 +514,7 @@ impl RustStudioApp {
             confirm_delete: None,
             word_wrap: settings.word_wrap,
             font_size: settings.font_size,
+            ui_scale: settings.ui_scale.clamp(0.8, 1.6),
             selected_path: None,
             explorer_prompt: None,
             search_results: Vec::new(),
@@ -612,6 +620,10 @@ impl RustStudioApp {
                         .get("font_size")
                         .and_then(|x| x.as_f64())
                         .unwrap_or(14.0) as f32,
+                    ui_scale: v
+                        .get("ui_scale")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(1.0) as f32,
                     word_wrap: v
                         .get("word_wrap")
                         .and_then(|x| x.as_bool())
@@ -637,6 +649,7 @@ impl RustStudioApp {
         let v = serde_json::json!({
             "light_theme": s.light_theme,
             "font_size": s.font_size,
+            "ui_scale": s.ui_scale,
             "word_wrap": s.word_wrap,
             "recent_projects": s.recent_projects,
         });
@@ -653,6 +666,7 @@ impl RustStudioApp {
         self.save_settings(&Settings {
             light_theme: self.theme == crate::theme::light_theme(),
             font_size: self.font_size,
+            ui_scale: self.ui_scale,
             word_wrap: self.word_wrap,
             recent_projects: self.recent_projects.iter().map(|p| p.display().to_string()).collect(),
         });
@@ -2209,6 +2223,22 @@ impl eframe::App for RustStudioApp {
         // Применяем темную тему.
         ctx.set_visuals(egui::Visuals::dark());
 
+        // Масштаб интерфейса: умножаем шрифты всех text-стилей UI на
+        // `ui_scale`, чтобы масштабировались меню, кнопки и панели, а не
+        // только редактор. Применяем каждый кадр заново от базовых значений,
+        // чтобы не накапливалось.
+        {
+            let scale = self.ui_scale.clamp(0.8, 1.6);
+            let base = egui::style::default_text_styles();
+            ctx.all_styles_mut(|style| {
+                for (ts, font_id) in base.iter() {
+                    if let Some(cur) = style.text_styles.get_mut(ts) {
+                        cur.size = font_id.size * scale;
+                    }
+                }
+            });
+        }
+
         // ---- Меню (верхняя панель) ----
         // Раскрывается меню и компактная панель инструментов: десятки
         // мелких кнопок заменены на меню «Файл, Правка, Вид, Поиск,
@@ -2542,6 +2572,16 @@ impl eframe::App for RustStudioApp {
                         self.font_size = (self.font_size - 1.0).max(10.0);
                         self.persist_settings();
                         self.push_status(format!("Шрифт: {:.0}", self.font_size));
+                    }
+                    if ui.button("Масштаб интерфейса: +").clicked() {
+                        self.ui_scale = (self.ui_scale + 0.1).min(1.6);
+                        self.persist_settings();
+                        self.push_status(format!("Масштаб интерфейса: {:.1}", self.ui_scale));
+                    }
+                    if ui.button("Масштаб интерфейса: −").clicked() {
+                        self.ui_scale = (self.ui_scale - 0.1).max(0.8);
+                        self.persist_settings();
+                        self.push_status(format!("Масштаб интерфейса: {:.1}", self.ui_scale));
                     }
                     ui.separator();
                     if ui.button("Авто-отступы").clicked() {
@@ -4062,6 +4102,16 @@ impl RustStudioApp {
         }
         if input.modifiers.ctrl && input.key_pressed(egui::Key::Minus) {
             self.font_size = (self.font_size - 1.0).max(10.0);
+            self.persist_settings();
+        }
+        // Ctrl+Alt+= / Ctrl+Alt+- — масштаб интерфейса (всё UI, не только
+        // редактор).
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::Equals) {
+            self.ui_scale = (self.ui_scale + 0.1).min(1.6);
+            self.persist_settings();
+        }
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::Minus) {
+            self.ui_scale = (self.ui_scale - 0.1).max(0.8);
             self.persist_settings();
         }
         // Ctrl+Tab / Ctrl+Shift+Tab — переключить вкладку.
