@@ -63,7 +63,7 @@ jobs:
             done
           fi
           if [ -f logs/test.log ]; then
-            grep -E "^error(\[|:)|^failures:" logs/test.log | head -40 | while IFS= read -r line; do
+            grep -E "^test .*FAILED|panicked at|assertion|^error(\[|:)|^failures:" logs/test.log | head -50 | while IFS= read -r line; do
               echo "::error::test: $line"
             done
           fi
