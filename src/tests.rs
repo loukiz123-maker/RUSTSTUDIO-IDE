@@ -1595,10 +1595,10 @@ fn test_pdb_prompt() {
 
 #[test]
 fn test_pdb_break_commands() {
-    assert_eq!(crate::pdb::break_command("a/b.py", 33), "break a/b.py:33");
+    assert_eq!(crate::pdb::break_command("a/b.py", 33), "break a/b.py:33".to_string());
     let pairs = vec![("a.py".to_string(), 1usize), ("b.py".to_string(), 2usize)];
     let cmds = crate::pdb::breakpoint_commands(&pairs);
-    assert_eq!(cmds, vec!["break a.py:1", "break b.py:2"]);
+    assert_eq!(cmds, vec!["break a.py:1".to_string(), "break b.py:2".to_string()]);
 }
 
 #[test]

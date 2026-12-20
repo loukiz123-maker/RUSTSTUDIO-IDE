@@ -1129,7 +1129,7 @@ impl RustStudioApp {
         let path_label = path.display().to_string();
         // Рабочие потоки читают вывод процесса и отправляют куски в UI.
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let spawn_result = std::thread::spawn(move || -> std::io::Result<(std::process::Child, std::process::ChildStdin)> {
+        let spawn_result = std::thread::spawn(move || -> std::io::Result<(std::process::Child, Option<std::process::ChildStdin>)> {
             let mut cmd = std::process::Command::new("python3");
             cmd.arg("-m")
                 .arg("pdb")
@@ -1316,7 +1316,10 @@ impl RustStudioApp {
         let out = job.output.text().to_string();
         // pdb сообщает о завершении программы после `continue` в конце.
         if out.contains("The program finished") {
-            send_debug_commands_to_job(job, &[crate::pdb::step_command(crate::pdb::StepAction::Quit)]);
+            send_debug_commands_to_job(
+                job,
+                &[crate::pdb::step_command(crate::pdb::StepAction::Quit).to_string()],
+            );
             job.finished = true;
             job.awaiting_pause = false;
             drop(job);
@@ -1357,7 +1360,7 @@ impl RustStudioApp {
             let from = job.locals_scanned.min(out.chars().count());
             let fresh: String = out.chars().skip(from).collect();
             for (name, value) in crate::pdb::parse_locals(&fresh) {
-                let type_name = crate::pdb::value_type(&value);
+                let type_name = crate::pdb::value_type(&value).to_string();
                 pending_vars.push((name, value, type_name));
             }
         }
@@ -5321,7 +5324,7 @@ impl RustStudioApp {
         let debug_row = match (&self.debugger.state, self.documents.get(doc_idx)) {
             (DebugState::Paused { row, file }, Some(doc)) => {
                 match (doc.path(), file.as_str()) {
-                    (Some(p), f) if p.display().to_string() == f => Some(*row),
+                    (Some(p), f) if p.display().to_string() == f.to_string() => Some(*row),
                     _ => None,
                 }
             }
@@ -5671,8 +5674,8 @@ impl RustStudioApp {
                     ui.painter().circle(
                         egui::pos2(bp_x + 4.0, y),
                         3.0,
-                        egui::Stroke::new(1.0, self.theme.accent),
                         egui::Color32::TRANSPARENT,
+                        egui::Stroke::new(1.0, self.theme.accent),
                     );
                 }
             }
