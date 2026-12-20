@@ -1,0 +1,15 @@
+[package]
+name = "ruststudio"
+version = "0.1.0"
+edition = "2021"
+description = "RustStudio — нативная десктопная IDE на Rust (реализована с нуля, по функционалу близка к Visual Studio)"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "x11", "default_fonts"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+
+[profile.dev]
+opt-level = 1

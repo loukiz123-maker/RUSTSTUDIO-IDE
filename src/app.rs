@@ -1,0 +1,5239 @@
+//! Главное приложение RustStudio на eframe/egui.
+//!
+//! Собирает все панели: меню, обозреватель файлов, редактор с подсветкой,
+//! хлебные крошки, миникарту, панель поиска/замены, терминал, отладчик и
+//! строку состояния. Горячие клавиши обрабатываются здесь.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use eframe::egui;
+use eframe::Frame;
+
+use crate::debugger::{DebugState, Debugger};
+use crate::document::Document;
+use crate::editor::{self, EditorState};
+use crate::filetree::{filter_files_by_name, FileTree};
+use crate::panels::SearchPanel;
+use crate::pyintel;
+use crate::terminal::Terminal;
+use crate::theme::Theme;
+
+/// Высота строки в редакторе (шрифт 14pt, моноширинный).
+const ROW_HEIGHT: f32 = 18.0;
+
+/// Вычислить character-index под указателем мыши в тексте TextEdit.
+fn char_index_at_pointer(out: &egui::widgets::text_edit::TextEditOutput, mouse: egui::Pos2) -> Option<usize> {
+    if out.galley.rows.is_empty() {
+        return None;
+    }
+    let row_h = out
+        .galley
+        .rows
+        .first()
+        .map(|r| r.row.height())
+        .unwrap_or(ROW_HEIGHT);
+    let rel_y = mouse.y - out.galley_pos.y;
+    let mut row_idx = (rel_y / row_h).max(0.0) as usize;
+    row_idx = row_idx.min(out.galley.rows.len() - 1);
+    let placed = &out.galley.rows[row_idx];
+    let rel_x = (mouse.x - (out.galley_pos.x + placed.pos.x)).max(0.0);
+    let in_row = placed.row.char_at(rel_x);
+    let mut char_idx = in_row;
+    for r in &out.galley.rows[..row_idx] {
+        char_idx += r.row.char_count_including_newline();
+    }
+    Some(char_idx)
+}
+
+/// Состояние приложения.
+pub struct RustStudioApp {
+    /// Открытые документы.
+    documents: Vec<Document>,
+    /// Индекс активного документа.
+    active: usize,
+    /// Дерево файлов проекта.
+    file_tree: FileTree,
+    /// Корневой каталог проекта.
+    root: PathBuf,
+    /// Панель поиска/замены.
+    search_panel: SearchPanel,
+    /// Встроенный терминал.
+    terminal: Terminal,
+    /// Отладчик.
+    debugger: Debugger,
+    /// Тема.
+    theme: Theme,
+    /// Состояние редактора.
+    editor_state: EditorState,
+    /// История сообщений (строка состояния).
+    status_messages: VecDeque<String>,
+    /// Показывать ли панель поиска.
+    show_search: bool,
+    /// Показывать ли терминал.
+    show_terminal: bool,
+    /// Режим поиска по истории команд терминала (Ctrl+R).
+    terminal_search: bool,
+    /// Запрос в режиме поиска истории.
+    terminal_search_query: String,
+    /// Выбранный элемент в результатах поиска истории.
+    terminal_search_index: usize,
+    /// Блочное выделение строк истории терминала (Alt+перетаскивание).
+    terminal_sel: Option<(usize, usize)>,
+    /// Якорь перетаскивания для блочного выделения терминала.
+    terminal_sel_anchor: Option<usize>,
+    /// Показывать ли панель отладки.
+    show_debugger: bool,
+    /// Состояние автодополнения (пока открыто).
+    completion_open: bool,
+    /// Выбранный индекс автодополнения.
+    completion_selected: usize,
+    /// Показывать ли панель символов.
+    show_symbols: bool,
+    /// Фильтр по названию символа в панели символов.
+    symbols_filter: String,
+    /// Открыто окно «Перейти к строке».
+    show_goto: bool,
+    /// Открыто окно быстрого открытия символа (Ctrl+Shift+O).
+    show_symbol_picker: bool,
+    /// Открыто окно переименовывания символа (F2).
+    show_rename: bool,
+    /// Ввод нового имени в окне переименовывания.
+    rename_value: String,
+    /// Индекс вкладки, закрывание которой требует подтверждения.
+    pending_close: Option<usize>,
+    /// Включить ли перенос строк в редакторе.
+    word_wrap: bool,
+    /// Размер шрифта редактора (масштаб Ctrl+= / Ctrl+-).
+    font_size: f32,
+    /// Выбранный в обозревателе путь (для удаления/переименования).
+    selected_path: Option<std::path::PathBuf>,
+    /// Запрос создания/переименования (окно ввода пути).
+    explorer_prompt: Option<ExplorerPrompt>,
+    /// Результаты последнего поиска (для панели с кликом-переходом).
+    search_results: Vec<crate::panels::SearchMatch>,
+    /// Строка (0-based) в миникарте, с которой началось перетаскивание —
+    /// аккурат для выделения диапазона строк мышью.
+    minimap_anchor: Option<usize>,
+    /// Поиск по всему проекту (в противном случае — по активному файлу).
+    search_project_mode: bool,
+    /// Открыто окно быстрого открытия файлов (Ctrl+P).
+    show_quick_open: bool,
+    /// История открытых файлов (для быстрого открытия).
+    recent_files: Vec<PathBuf>,
+    /// История навигации по открытым документам (для Alt+←/→).
+    /// Хранит пути документов — устойчива к смещению индексов при
+    /// закрытии вкладок.
+    nav_history: Vec<PathBuf>,
+    /// Позиция в истории навигации (len — «за будущим концом»).
+    nav_pos: usize,
+    /// Текущий запрос в окне быстрого открытия.
+    quick_open_query: String,
+    /// Номер страницы в окне быстрого открытия.
+    quick_open_page: usize,
+    /// Выбранная строка в окне быстрого открытия.
+    quick_open_index: usize,
+    /// Открыта палитра команд (Ctrl+Shift+P).
+    show_palette: bool,
+    /// Запрос в палитре команд.
+    palette_query: String,
+    /// Выбранная команда в палитре.
+    palette_index: usize,
+    /// Закладки строк (файл, строка, подпись).
+    bookmarks: Vec<Bookmark>,
+    /// Показ панели закладок.
+    show_bookmarks: bool,
+    /// Фильтр закладок (поиск по тексту).
+    bookmarks_filter: String,
+    /// Показ панели задач (TODO/FIXME в открытых файлах).
+    show_tasks: bool,
+    /// Фильтр задач (поиск по тексту задач).
+    tasks_filter: String,
+    /// Путь для окна «Свойства» (если открыто).
+    properties_path: Option<PathBuf>,
+    /// Включено автосохранение несохранённых файлов.
+    autosave: bool,
+    /// Включены авто-отступы при вводе новой строки.
+    auto_indent: bool,
+    /// Включена подсветка парных скобок.
+    bracket_highlight: bool,
+    /// Включена подсветка всех совпадений слова под курсором.
+    word_highlight_enabled: bool,
+    /// Включена подсветка пробелов в конце строки (trailing whitespace).
+    trailing_ws_highlight: bool,
+    /// Отображается ли миникарта (справа от редактора).
+    show_minimap: bool,
+    /// Подсвечивается ли строка курсора в редакторе и миникарте.
+    cursor_line_highlight: bool,
+    /// Отображаются ли хлебные крошки над редактором.
+    show_breadcrumbs: bool,
+    /// Открыто ли окно «Свойства» (только при активном пути).
+    show_properties: bool,
+    /// Включено автозакрытие скобок при вводе открывающих символов.
+    auto_close_brackets: bool,
+    /// Синхронная прокрутка панели сплита с основной панелью.
+    sync_split_scroll: bool,
+    /// Отображаются ли Git-статусы файлов в обозревателе.
+    show_git_status: bool,
+    /// Подсвечивается ли диапазон выделения в миникарте.
+    minimap_selection_highlight: bool,
+    /// Подсвечивается ли полоса видимого диапазона в миникарте.
+    minimap_viewport_highlight: bool,
+    /// Отображаются ли скрытые файлы (начиная с «.») в обозревателе.
+    show_hidden: bool,
+    /// Форматировать документ перед сохранением.
+    format_on_save: bool,
+    /// Авто-прокрутка терминала к новым строкам.
+    terminal_autoscroll: bool,
+    /// Отображаются ли номера строк в гуттере.
+    show_line_numbers: bool,
+    /// Подсветка синтаксиса в редакторе.
+    syntax_highlight: bool,
+    /// Отображаются ли маркеры своппа в гуттере.
+    show_fold_markers: bool,
+    /// Отображаются ли маркеры закладок в гуттере.
+    show_bookmark_markers: bool,
+    /// Счётчик кадров (для периодической авто-сохранения).
+    frame_counter: u64,
+    /// Фильтр по имени в обозревателе.
+    explorer_filter: String,
+    /// Фокус навигации в обозревателе (путь компонент имён, или None).
+    explorer_focus: Option<Vec<String>>,
+    /// Текущий Git-статус файлов (path -> статус: M/U/A/D/...).
+    git_status: std::collections::HashMap<PathBuf, String>,
+    /// Включен ли режим разделённого редактора (сплит).
+    split_active: bool,
+    /// Индекс документа в правой панели сплита.
+    split_doc: usize,
+    /// Состояние редактора правой панели сплита.
+    split_editor_state: EditorState,
+    /// Отношение ширины левой панели сплита (0.0..1.0).
+    split_ratio: f32,
+    /// Ориентация сплита: true — вертикальный (панели сверху/снизу),
+    /// false — горизонтальный (панели слева/справа, по умолчанию).
+    split_vertical: bool,
+}
+
+/// Команда палитры команд (Ctrl+Shift+P).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteCommand {
+    OpenFile,
+    Save,
+    SaveAll,
+    NewFile,
+    NewDir,
+    Rename,
+    Delete,
+    Find,
+    Replace,
+    GotoLine,
+    Symbols,
+    QuickOpen,
+    ToggleTheme,
+    ToggleWrap,
+    RefreshTree,
+    ClearTerminal,
+    ToggleSplit,
+    ToggleTasks,
+    FormatDocument,
+}
+
+impl PaletteCommand {
+    /// Человекочитаемое имя команды.
+    fn label(self) -> &'static str {
+        match self {
+            PaletteCommand::OpenFile => "Открыть файл (Ctrl+P)",
+            PaletteCommand::Save => "Сохранить файл (Ctrl+S)",
+            PaletteCommand::SaveAll => "Сохранить все файлы (Ctrl+Alt+S)",
+            PaletteCommand::NewFile => "Создать новый файл",
+            PaletteCommand::NewDir => "Создать новый каталог",
+            PaletteCommand::Rename => "Переименовать выбранный элемент",
+            PaletteCommand::Delete => "Удалить выбранный элемент",
+            PaletteCommand::Find => "Поиск (Ctrl+F)",
+            PaletteCommand::Replace => "Замена (Ctrl+H)",
+            PaletteCommand::GotoLine => "Перейти к строке (Ctrl+G)",
+            PaletteCommand::Symbols => "Панель символов",
+            PaletteCommand::QuickOpen => "Быстрое открытие файла (Ctrl+P)",
+            PaletteCommand::ToggleTheme => "Переключить тему",
+            PaletteCommand::ToggleWrap => "Перенести строки / не переносить",
+            PaletteCommand::RefreshTree => "Обновить обозреватель",
+            PaletteCommand::ClearTerminal => "Очистить терминал",
+            PaletteCommand::ToggleSplit => "Переключить сплит-редактор",
+            PaletteCommand::ToggleTasks => "Переключить панель задач",
+            PaletteCommand::FormatDocument => "Форматировать документ (Ctrl+Shift+F)",
+        }
+    }
+}
+
+/// Действие контекстного меню обозревателя.
+#[derive(Clone, Copy)]
+enum ExplorerMenuAction {
+    Open,
+    CopyPath,
+    Rename,
+    Delete,
+    Properties,
+    OpenInTerminal,
+}
+
+/// Действие навигации стрелками в обозревателе.
+#[derive(Clone, Copy)]
+enum ExplorerNavAction {
+    Activate,
+    Collapse,
+    Expand,
+}
+
+/// Действие контекстного меню редактора.
+#[derive(Clone, Copy)]
+enum EditorMenuAction {
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    SelectAll,
+}
+
+/// Закладка (маркер) строки в файле.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bookmark {
+    /// Путь файла.
+    pub path: PathBuf,
+    /// Номер строки (начиная с 1).
+    pub row: usize,
+    /// Пользовательская подпись (может быть пустой).
+    pub label: String,
+}
+
+/// Сохранённые настройки приложения (в ~/.ruststudio/settings.json).
+#[derive(Clone)]
+pub struct Settings {
+    /// Если `true` — светлая тема.
+    pub light_theme: bool,
+    /// Размер шрифта редактора.
+    pub font_size: f32,
+    /// Перенос строк.
+    pub word_wrap: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            light_theme: false,
+            font_size: 14.0,
+            word_wrap: false,
+        }
+    }
+}
+
+/// Запрос операции над файлом/каталогом в обозревателе.
+#[derive(Clone)]
+pub struct ExplorerPrompt {
+    /// Заголовок окна.
+    pub title: String,
+    /// Предварительно заполненное значение.
+    pub initial: String,
+    /// Базовый каталог (для создания) или родительский каталог.
+    pub base: std::path::PathBuf,
+    /// Вид операции.
+    pub action: ExplorerAction,
+}
+
+/// Вид операции обозревателя.
+#[derive(Clone)]
+pub enum ExplorerAction {
+    /// Создать файл.
+    NewFile,
+    /// Создать каталог.
+    NewDir,
+    /// Переименовать.
+    Rename,
+}
+
+impl RustStudioApp {
+    /// Создать приложение.
+    pub fn new(root: impl Into<PathBuf>, files: Vec<PathBuf>) -> Self {
+        let root = root.into();
+        let settings = Self::load_settings();
+        let theme = if settings.light_theme {
+            crate::theme::light_theme()
+        } else {
+            Theme::default()
+        };
+        let mut app = RustStudioApp {
+            documents: Vec::new(),
+            active: 0,
+            file_tree: FileTree::build(&root),
+            root,
+            search_panel: SearchPanel::new(),
+            terminal: Terminal::new(),
+            debugger: Debugger::new(),
+            theme,
+            editor_state: EditorState::default(),
+            status_messages: VecDeque::new(),
+            show_search: false,
+            show_terminal: false,
+            terminal_search: false,
+            terminal_search_query: String::new(),
+            terminal_search_index: 0,
+            terminal_sel: None,
+            terminal_sel_anchor: None,
+            show_debugger: false,
+            completion_open: false,
+            completion_selected: 0,
+            show_symbols: true,
+            symbols_filter: String::new(),
+            show_goto: false,
+            show_symbol_picker: false,
+            show_rename: false,
+            rename_value: String::new(),
+            pending_close: None,
+            word_wrap: settings.word_wrap,
+            font_size: settings.font_size,
+            selected_path: None,
+            explorer_prompt: None,
+            search_results: Vec::new(),
+            minimap_anchor: None,
+            search_project_mode: false,
+            show_quick_open: false,
+            recent_files: Vec::new(),
+            nav_history: Vec::new(),
+            nav_pos: 0,
+            quick_open_query: String::new(),
+            quick_open_page: 0,
+            quick_open_index: 0,
+            show_palette: false,
+            palette_query: String::new(),
+            palette_index: 0,
+            bookmarks: Vec::new(),
+            show_bookmarks: false,
+            bookmarks_filter: String::new(),
+            show_tasks: true,
+            tasks_filter: String::new(),
+            properties_path: None,
+            autosave: false,
+            auto_indent: true,
+            bracket_highlight: true,
+            word_highlight_enabled: true,
+            trailing_ws_highlight: true,
+            show_minimap: true,
+            cursor_line_highlight: true,
+            show_breadcrumbs: true,
+            show_properties: false,
+            auto_close_brackets: true,
+            sync_split_scroll: true,
+            show_git_status: true,
+            minimap_selection_highlight: true,
+            minimap_viewport_highlight: true,
+            show_hidden: false,
+            format_on_save: false,
+            terminal_autoscroll: true,
+            show_line_numbers: true,
+            syntax_highlight: true,
+            show_fold_markers: true,
+            show_bookmark_markers: true,
+            frame_counter: 0,
+            explorer_filter: String::new(),
+            explorer_focus: None,
+            git_status: std::collections::HashMap::new(),
+            split_active: false,
+            split_doc: 0,
+            split_editor_state: EditorState::default(),
+            split_ratio: 0.5,
+            split_vertical: false,
+        };
+        // Открыть переданные файлы.
+        for file in files {
+            if let Err(e) = app.open_file(&file) {
+                app.push_status(format!("Ошибка открытия {}: {e}", file.display()));
+            }
+        }
+        if app.documents.is_empty() {
+            app.documents.push(Document::from_text(String::new()));
+        }
+        app.editor_state = editor::editor_state_for(&app.documents[app.active]);
+        // Рабочий каталог терминала — корень проекта.
+        app.terminal.cwd = app.root.clone();
+        // Загрузить Git-статусы (если корень — Git-каталог).
+        app.refresh_git_status();
+        app
+    }
+
+    /// Добавить сообщение в строку состояния.
+    fn push_status(&mut self, msg: String) {
+        self.status_messages.push_back(msg);
+        while self.status_messages.len() > 5 {
+            self.status_messages.pop_front();
+        }
+    }
+
+    /// Путь к файлу настроек.
+    fn settings_path() -> PathBuf {
+        let base = std::env::var("HOME")
+            .map(|h| PathBuf::from(h))
+            .unwrap_or_else(|_| PathBuf::from("."));
+        base.join(".ruststudio").join("settings.json")
+    }
+
+    /// Загружать настройки из ~/.ruststudio/settings.json.
+    fn load_settings() -> Settings {
+        match std::fs::read_to_string(Self::settings_path()) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => Settings {
+                    light_theme: v
+                        .get("light_theme")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                    font_size: v
+                        .get("font_size")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(14.0) as f32,
+                    word_wrap: v
+                        .get("word_wrap")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false),
+                },
+                Err(_) => Settings::default(),
+            },
+            Err(_) => Settings::default(),
+        }
+    }
+
+    /// Сохранить настройки в ~/.ruststudio/settings.json.
+    fn save_settings(&self, s: &Settings) {
+        let v = serde_json::json!({
+            "light_theme": s.light_theme,
+            "font_size": s.font_size,
+            "word_wrap": s.word_wrap,
+        });
+        if let Ok(json) = serde_json::to_string_pretty(&v) {
+            if let Some(parent) = Self::settings_path().parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(Self::settings_path(), json);
+        }
+    }
+
+    /// Сохранить текущие настройки (тема, шрифт, перенос).
+    fn persist_settings(&self) {
+        self.save_settings(&Settings {
+            light_theme: self.theme == crate::theme::light_theme(),
+            font_size: self.font_size,
+            word_wrap: self.word_wrap,
+        });
+    }
+
+    /// Список команд палитры (с учётом фильтра запроса).
+    fn palette_commands(&self, query: &str) -> Vec<PaletteCommand> {
+        let all = [
+            PaletteCommand::OpenFile,
+            PaletteCommand::Save,
+            PaletteCommand::SaveAll,
+            PaletteCommand::NewFile,
+            PaletteCommand::NewDir,
+            PaletteCommand::Rename,
+            PaletteCommand::Delete,
+            PaletteCommand::Find,
+            PaletteCommand::Replace,
+            PaletteCommand::GotoLine,
+            PaletteCommand::Symbols,
+            PaletteCommand::QuickOpen,
+            PaletteCommand::ToggleTheme,
+            PaletteCommand::ToggleWrap,
+            PaletteCommand::RefreshTree,
+            PaletteCommand::ClearTerminal,
+            PaletteCommand::ToggleSplit,
+            PaletteCommand::ToggleTasks,
+            PaletteCommand::FormatDocument,
+        ];
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            all.to_vec()
+        } else {
+            all.into_iter()
+                .filter(|c| c.label().to_lowercase().contains(&q))
+                .collect()
+        }
+    }
+
+    /// Выполнить выбранную команду палитры.
+    fn run_palette_command(&mut self, cmd: PaletteCommand) {
+        match cmd {
+            PaletteCommand::OpenFile | PaletteCommand::QuickOpen => {
+                self.show_quick_open = true;
+                self.quick_open_page = 0;
+                self.quick_open_index = 0;
+                self.quick_open_query.clear();
+            }
+            PaletteCommand::Save => self.save_active(),
+            PaletteCommand::SaveAll => self.save_all(),
+            PaletteCommand::NewFile => self.start_new_file(),
+            PaletteCommand::NewDir => self.start_new_dir(),
+            PaletteCommand::Rename => self.start_rename(),
+            PaletteCommand::Delete => self.delete_selected(),
+            PaletteCommand::Find | PaletteCommand::Replace => self.show_search = true,
+            PaletteCommand::GotoLine => self.show_goto = true,
+            PaletteCommand::Symbols => self.show_symbols = !self.show_symbols,
+            PaletteCommand::ToggleTheme => {
+                self.theme = if self.theme == Theme::default() {
+                    crate::theme::light_theme()
+                } else {
+                    Theme::default()
+                };
+                self.persist_settings();
+            }
+            PaletteCommand::ToggleWrap => {
+                self.word_wrap = !self.word_wrap;
+                self.persist_settings();
+                self.push_status(format!("Перенос строк: {}", self.word_wrap));
+            }
+            PaletteCommand::RefreshTree => self.refresh_tree(),
+            PaletteCommand::ClearTerminal => {
+                self.terminal.clear();
+            }
+            PaletteCommand::ToggleSplit => self.toggle_split(),
+            PaletteCommand::ToggleTasks => {
+                self.show_tasks = !self.show_tasks;
+            }
+            PaletteCommand::FormatDocument => {
+                if let Some(doc) = self.active_doc_mut() {
+                    editor::format_document(doc);
+                    doc.mark_dirty();
+                    self.push_status("Документ отформатирован".to_string());
+                }
+            }
+        }
+    }
+
+    /// Переключить сплит-редактор. Если включено — назначает активный
+    /// документ правой панелью; если выключено — сбрасывает состояние.
+    fn toggle_split(&mut self) {
+        if self.split_active {
+            self.split_active = false;
+            self.push_status("Сплит-редактор выключен".to_string());
+        } else {
+            self.split_active = true;
+            self.split_doc = self.active;
+            self.split_editor_state =
+                editor::editor_state_for(&self.documents[self.split_doc]);
+            self.push_status("Сплит-редактор включён".to_string());
+        }
+    }
+
+    /// Переключить ориентацию сплита: горизонтальная (по умолчанию)
+    /// ↔ вертикальная (панели сверху/снизу).
+    fn toggle_split_orientation(&mut self) {
+        if !self.split_active {
+            self.push_status("Сначала включите сплит-редактор".to_string());
+            return;
+        }
+        self.split_vertical = !self.split_vertical;
+        self.split_ratio = 0.5;
+        self.push_status(
+            if self.split_vertical {
+                "Сплит-редактор: вертикальный"
+            } else {
+                "Сплит-редактор: горизонтальный"
+            }
+            .to_string(),
+        );
+    }
+
+    /// Навигация по истории открытых документов (Alt+←/→).
+    /// `delta` — -1 для назад, 1 для вперёд. История хранит пути
+    /// документов, поэтому устойчива к смещению индексов вкладок.
+    fn navigate_history(&mut self, delta: i64) {
+        if self.nav_history.is_empty() {
+            return;
+        }
+        let current_path = self.documents[self.active]
+            .path()
+            .map(|p| p.to_path_buf());
+        let base_pos = match current_path.as_ref().and_then(|p| self.nav_history.iter().position(|x| x == p)) {
+            Some(p) => p,
+            None => {
+                // Текущий документ не в истории — начинаем с него.
+                if let Some(p) = current_path {
+                    self.nav_history.retain(|x| x != &p);
+                    self.nav_history.push(p);
+                    self.nav_pos = self.nav_history.len();
+                }
+                return;
+            }
+        };
+        let n = self.nav_history.len();
+        let new_pos = (base_pos as i64 + delta).rem_euclid(n as i64) as usize;
+        self.nav_pos = new_pos + 1;
+        if let Some(new_path) = self.nav_history.get(new_pos) {
+            if let Some(idx) = self
+                .documents
+                .iter()
+                .position(|d| d.path() == Some(new_path))
+            {
+                self.active = idx;
+                self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+            }
+        }
+    }
+
+    /// Переподготовить закладки при закрытии/переходе — удалить дубли.
+    fn normalize_bookmarks(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.bookmarks
+            .retain(|b| seen.insert((b.path.clone(), b.row)));
+    }
+
+    /// Переключить закладку на строку активного файла.
+    fn toggle_bookmark_at_cursor(&mut self) {
+        let (path, row) = match self.active_doc() {
+            Some(doc) => match doc.path() {
+                Some(p) => (p.to_path_buf(), doc.row_of_cursor()),
+                None => return,
+            },
+            None => return,
+        };
+        if let Some(pos) = self
+            .bookmarks
+            .iter()
+            .position(|b| b.path == path && b.row == row)
+        {
+            self.bookmarks.remove(pos);
+        } else {
+            self.bookmarks.push(Bookmark {
+                path: path.clone(),
+                row,
+                label: String::new(),
+            });
+        }
+        self.push_status(format!("Закладка: {}:{}", short_path(&self.root, &path), row));
+    }
+
+    /// Перейти к следующей / предыдущей закладке (`forward` = наперёд).
+    fn jump_bookmark(&mut self, forward: bool) {
+        if self.bookmarks.is_empty() {
+            return;
+        }
+        let current = match self.active_doc() {
+            Some(doc) => match doc.path() {
+                Some(p) => Some((p.to_path_buf(), doc.row_of_cursor())),
+                None => None,
+            },
+            None => None,
+        };
+        let pos = current.and_then(|c| {
+            self.bookmarks
+                .iter()
+                .position(|b| b.path == c.0 && b.row == c.1)
+        });
+        let next = match pos {
+            Some(i) if forward => (i + 1) % self.bookmarks.len(),
+            Some(i) if !forward => i.checked_sub(1).unwrap_or(self.bookmarks.len() - 1),
+            Some(_) => 0,
+            None => self.bookmarks.len() - 1,
+        };
+        let bm = self.bookmarks[next].clone();
+        if let Err(e) = self.open_file(&bm.path) {
+            self.push_status(format!("Ошибка открытия: {e}"));
+            return;
+        }
+        if let Some(doc) = self.active_doc_mut() {
+            editor::set_single_cursor(doc, doc.rowcol_to_index(bm.row.saturating_sub(1), 0));
+        }
+        self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+        self.editor_state.scroll_row = 0;
+        self.editor_state.scroll_col = 0;
+        self.push_status(format!(
+            "Закладка {}:{}",
+            short_path(&self.root, &bm.path),
+            bm.row
+        ));
+    }
+
+    /// Удалить закладку в строке под курсором (Alt+B при наличии).
+    fn remove_bookmark_at_cursor(&mut self) {
+        let current = match self.active_doc() {
+            Some(doc) => match doc.path() {
+                Some(p) => Some((p.to_path_buf(), doc.row_of_cursor())),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some((path, row)) = current {
+            if let Some(pos) = self
+                .bookmarks
+                .iter()
+                .position(|b| b.path == path && b.row == row)
+            {
+                self.bookmarks.remove(pos);
+            }
+        }
+    }
+
+    /// Открыть файл.
+    pub fn open_file(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+        let text = std::fs::read_to_string(path)?;
+        if let Some(existing) = self
+            .documents
+            .iter_mut()
+            .find(|d| d.path() == Some(path))
+        {
+            *existing = Document::from_file(path.to_path_buf(), text);
+            existing.ensure_highlight();
+            self.active = self
+                .documents
+                .iter()
+                .position(|d| d.path() == Some(path))
+                .unwrap_or(0);
+        } else {
+            let mut doc = Document::from_file(path.to_path_buf(), text);
+            doc.set_folds(pyintel::fold_blocks_to_ranges(&pyintel::fold_ranges(doc.text())));
+            doc.ensure_highlight();
+            self.active = self.documents.len();
+            self.documents.push(doc);
+        }
+        self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+        // История навигации: путь текущей вкладки вписывается в историю,
+        // позиция в истории ставится на неё (дубликаты убираются).
+        if let Some(pos) = self.nav_history.iter().position(|p| p == path) {
+            self.nav_history.truncate(pos);
+        }
+        self.nav_history.push(path.to_path_buf());
+        self.nav_pos = self.nav_history.len();
+        // История открытых файлов (в начало, без дубликатов, кап 20).
+        if let Some(pos) = self.recent_files.iter().position(|p| p == path) {
+            self.recent_files.remove(pos);
+        }
+        self.recent_files.insert(0, path.to_path_buf());
+        self.recent_files.truncate(20);
+        // Развёртываем каталоги по пути файла в обозревателе.
+        let dirs: Vec<String> = path
+            .parent()
+            .and_then(|p| p.strip_prefix(&self.root).ok())
+            .map(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.file_tree.expand_path(&dirs);
+        Ok(())
+    }
+
+    /// Сохранить активный документ.
+    fn save_active(&mut self) {
+        if let Some(doc) = self.documents.get_mut(self.active) {
+            // Форматирование перед сохранением (если включено).
+            if self.format_on_save {
+                editor::format_document(doc);
+                doc.mark_dirty();
+            }
+            if let Err(e) = doc.save() {
+                self.push_status(format!("Ошибка сохранения: {e}"));
+            } else {
+                self.push_status("Сохранено".to_string());
+            }
+        }
+    }
+
+    /// Сохранить все открытые документы.
+    fn save_all(&mut self) {
+        let mut saved = 0;
+        let mut failed = 0;
+        for doc in self.documents.iter_mut() {
+            // Форматирование перед сохранением (если включено).
+            if self.format_on_save {
+                editor::format_document(doc);
+                doc.mark_dirty();
+            }
+            match doc.save() {
+                Ok(()) => saved += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        if failed > 0 {
+            self.push_status(format!("Сохранено: {saved}, ошибок: {failed}"));
+        } else {
+            self.push_status(format!("Сохранено: {saved} документов"));
+        }
+    }
+
+    /// Запустить активный файл в терминале (python3 для .py, прямой
+    /// запуск для остальных) и вывести результат в историю терминала.
+    fn run_active_file(&mut self) {
+        let Some(doc) = self.documents.get(self.active) else {
+            self.push_status("Нет открытого файла для запуска".to_string());
+            return;
+        };
+        let Some(path) = doc.path() else {
+            self.push_status("Файл не привязан к пути — сохраните его для запуска".to_string());
+            return;
+        };
+        let path = path.to_path_buf();
+        let cmd = format!("run {}", path.display());
+        let result = crate::terminal::execute_command(&self.terminal.cwd, &cmd);
+        self.terminal.push_command(
+            cmd.clone(),
+            if result.text.is_empty() {
+                format!("$ {cmd}")
+            } else {
+                format!("$ {cmd}\n{}", result.text)
+            },
+            result.exit_code,
+        );
+        // Открываем терминал, чтобы пользователь увидел результат.
+        self.show_terminal = true;
+        if let Some(code) = result.exit_code {
+            self.push_status(format!("Запуск «{}»: exit {code}", path.display()));
+        } else {
+            self.push_status(format!("Запущено «{}»", path.display()));
+        }
+    }
+
+    /// Сохранить только несохранённые документы (для автосохранения).
+    fn save_dirty(&mut self) -> usize {
+        let mut saved = 0;
+        for doc in self.documents.iter_mut() {
+            if doc.is_dirty() {
+                if doc.save().is_ok() {
+                    saved += 1;
+                }
+            }
+        }
+        saved
+    }
+
+    /// Проверить автосохранение (каждые ~150 кадров).
+    fn tick_autosave(&mut self) {
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        if self.autosave && self.frame_counter % 150 == 0 {
+            let saved = self.save_dirty();
+            if saved > 0 {
+                self.push_status(format!("Автосохранено: {saved} файлов"));
+            }
+        }
+    }
+
+    /// Переименовать символ в активном документе (F2).
+    fn rename_symbol(&mut self, new_name: &str) {
+        if let Some(doc) = self.documents.get_mut(self.active) {
+            if let Some(sel) = doc.selections().first() {
+                let start = sel.start();
+                let end = sel.end();
+                if start < end {
+                    let word = doc.text()[start..end].to_string();
+                    let count = doc.rename_symbol(&word, new_name);
+                    self.push_status(format!("Переименовано: {count} вхождений"));
+                }
+            }
+        }
+    }
+
+    /// Извлечь переменную (Ctrl+Alt+E).
+    fn extract_variable(&mut self) {
+        if let Some(doc) = self.documents.get_mut(self.active) {
+            if let Some(sel) = doc.selections().first() {
+                if let Ok(var) = doc.extract_variable(sel.start(), sel.end()) {
+                    self.push_status(format!("Извлечено в переменную: {var}"));
+                }
+            }
+        }
+    }
+
+    /// Активный документ (мут).
+    fn active_doc_mut(&mut self) -> Option<&mut Document> {
+        self.documents.get_mut(self.active)
+    }
+
+    /// Активный документ.
+    fn active_doc(&self) -> Option<&Document> {
+        self.documents.get(self.active)
+    }
+
+    /// Запустить автодополнение в активном документе.
+    fn run_completion(&mut self) {
+        if let Some(doc) = self.active_doc() {
+            let pos = doc
+                .selections()
+                .first()
+                .map(|s| s.start())
+                .unwrap_or(0);
+            let comps = pyintel::completions_at(doc.text(), pos);
+            if !comps.is_empty() {
+                self.completion_open = true;
+                self.completion_selected = 0;
+            }
+        }
+    }
+
+    /// Применить выбранное автодополнение.
+    fn apply_completion(&mut self) {
+        if !self.completion_open {
+            return;
+        }
+        let idx = self.completion_selected;
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        let pos = doc.selections().first().map(|s| s.start()).unwrap_or(0);
+        let comps = pyintel::completions_at(doc.text(), pos);
+        if let Some(c) = comps.get(idx) {
+            doc.insert_text(pos, &c.label);
+            doc.ensure_highlight();
+        }
+        self.completion_open = false;
+    }
+
+    /// Имя вкладки для документа (без пути).
+    fn tab_label(&self, doc: &Document) -> String {
+        match doc.path() {
+            Some(p) => p
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Без имени".to_string()),
+            None => "Неспамлен".to_string(),
+        }
+    }
+
+    /// Ярлык типа файла для вкладки — короткое название расширения
+    /// (например, "PY", "RS") с цветом, или None для неизвестного типа.
+    fn file_badge(&self, doc: &Document) -> Option<(String, egui::Color32)> {
+        let ext = doc.path().and_then(|p| p.extension())?;
+        let ext = ext.to_string_lossy().to_uppercase();
+        let (label, color) = match ext.as_str() {
+            "py" => ("PY", self.theme.accent),
+            "rs" => ("RS", self.theme.accent),
+            "md" => ("MD", self.theme.warning),
+            "json" => ("JS", self.theme.error),
+            "toml" => ("TL", self.theme.hint),
+            "txt" => ("TX", self.theme.hint),
+            "sh" => ("SH", self.theme.warning),
+            _ => return None,
+        };
+        Some((label.to_string(), color))
+    }
+
+    /// Запросить закрытие вкладки (проверка на несохранённые изменения).
+    fn request_close(&mut self, idx: usize) {
+        if self.documents.len() <= 1 {
+            self.push_status("Нельзя закрыть последний документ".to_string());
+            return;
+        }
+        if self.documents[idx].is_dirty() {
+            self.pending_close = Some(idx);
+        } else {
+            self.close_document(idx);
+        }
+    }
+
+    /// Закрыть вкладку (удалить документ из списка открытых).
+    fn close_document(&mut self, idx: usize) {
+        if self.documents.len() <= 1 {
+            return;
+        }
+        self.documents.remove(idx);
+        if self.active >= self.documents.len() {
+            self.active = self.documents.len() - 1;
+        } else if self.active > idx {
+            self.active -= 1;
+        }
+        self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+        self.push_status("Вкладка закрыта".to_string());
+    }
+
+    /// Закрыть все вкладки (оставить одну).
+    fn close_all_tabs(&mut self) {
+        if self.documents.len() <= 1 {
+            self.push_status("Нет вкладок для закрытия".to_string());
+            return;
+        }
+        self.save_all();
+        // Сохраняем все и оставляем первую вкладку.
+        self.documents.truncate(1);
+        self.active = 0;
+        self.editor_state = editor::editor_state_for(&self.documents[0]);
+        self.push_status("Все вкладки закрыты".to_string());
+    }
+
+    /// Закрыть все вкладки, кроме указанной.
+    fn close_other_tabs(&mut self, keep: usize) {
+        if self.documents.len() <= 1 {
+            self.push_status("Нет других вкладок".to_string());
+            return;
+        }
+        self.save_all();
+        let doc = self.documents.remove(keep);
+        self.documents.clear();
+        self.documents.push(doc);
+        self.active = 0;
+        self.editor_state = editor::editor_state_for(&self.documents[0]);
+        self.push_status("Остальные вкладки закрыты".to_string());
+    }
+
+    /// Сохранить документ с заданным индексом.
+    fn save_document_index(&mut self, idx: usize) {
+        if let Some(doc) = self.documents.get_mut(idx) {
+            if let Err(e) = doc.save() {
+                self.push_status(format!("Ошибка сохранения: {e}"));
+            } else {
+                self.push_status("Сохранено".to_string());
+            }
+        }
+    }
+
+    /// Переместить курсор на заданную строку и подправить прокрутку.
+    fn jump_to_row(&mut self, row: usize) {
+        let row = row.min(self.documents[self.active].line_count() - 1);
+        if let Some(doc) = self.active_doc_mut() {
+            let idx = doc.rowcol_to_index(row, 0);
+            editor::set_single_cursor(doc, idx);
+        }
+        self.editor_state.scroll_row = row;
+        self.editor_state.scroll_col = 0;
+    }
+
+    /// Панель вкладок открытых документов.
+    fn render_tab_bar(&mut self, ui: &mut egui::Ui) {
+        if self.documents.is_empty() {
+            return;
+        }
+        let mut activate: Option<usize> = None;
+        let mut close_request: Option<usize> = None;
+        // Действия меню вкладок (применяются после рендера — без конфликта).
+        enum TabAction {
+            All,
+            Other(usize),
+            Duplicate(usize),
+        }
+        let mut tab_menu_action: Option<TabAction> = None;
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            for (i, doc) in self.documents.iter().enumerate() {
+                let is_active = i == self.active;
+                let name = self.tab_label(doc);
+                let label = if doc.is_dirty() {
+                    format!("● {name}")
+                } else {
+                    name
+                };
+                ui.horizontal(|ui| {
+                    // Ярлык типа файла (badge по расширению).
+                    if let Some((badge, color)) = self.file_badge(doc) {
+                        let bg = color.linear_multiply(0.2);
+                        let resp_badge = ui.allocate_rect(
+                            egui::Rect::from_min_max(
+                                egui::pos2(ui.cursor().min.x, ui.cursor().min.y),
+                                egui::pos2(ui.cursor().min.x + 18.0, ui.cursor().min.y + 12.0),
+                            ),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(resp_badge.rect, 2.0, bg);
+                        ui.painter().text(
+                            resp_badge.rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            badge,
+                            egui::FontId::new(8.0, egui::text::FontFamily::Monospace),
+                            color,
+                        );
+                        ui.add_space(3.0);
+                    }
+                    let resp = ui.selectable_label(is_active, label);
+                    if resp.clicked() {
+                        activate = Some(i);
+                    }
+                    if resp.clicked_by(egui::PointerButton::Middle) {
+                        close_request = Some(i);
+                    }
+                    if ui.small_button("✕").clicked() {
+                        close_request = Some(i);
+                    }
+                    // Контекстное меню вкладки.
+                    let mut menu_action: Option<u8> = None;
+                    resp.context_menu(|ui| {
+                        if ui.button("Закрыть вкладку").clicked() {
+                            menu_action = Some(1);
+                        }
+                        if ui.button("Закрыть все вкладки").clicked() {
+                            menu_action = Some(2);
+                        }
+                        if ui.button("Закрыть другие вкладки").clicked() {
+                            menu_action = Some(3);
+                        }
+                        if ui.button("Дублировать вкладку").clicked() {
+                            menu_action = Some(4);
+                        }
+                    });
+                    if let Some(action) = menu_action {
+                        match action {
+                            1 => close_request = Some(i),
+                            2 => tab_menu_action = Some(TabAction::All),
+                            3 => tab_menu_action = Some(TabAction::Other(i)),
+                            4 => tab_menu_action = Some(TabAction::Duplicate(i)),
+                            _ => {}
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+            }
+        });
+        if let Some(i) = activate {
+            self.active = i;
+            self.editor_state = editor::editor_state_for(&self.documents[i]);
+        }
+        if let Some(i) = close_request {
+            self.request_close(i);
+        }
+        if let Some(action) = tab_menu_action {
+            match action {
+                TabAction::All => self.close_all_tabs(),
+                TabAction::Other(i) => self.close_other_tabs(i),
+                TabAction::Duplicate(i) => self.duplicate_tab(i),
+            }
+        }
+    }
+
+    /// Дублировать вкладку (копия документа с тем же путём/текстом).
+    fn duplicate_tab(&mut self, idx: usize) {
+        let Some(doc) = self.documents.get(idx).cloned() else {
+            return;
+        };
+        // Копируем документ как новый (независимый, dirty=false).
+        let mut copy = doc;
+        copy.clear_dirty();
+        self.documents.insert(idx + 1, copy);
+        self.active = idx + 1;
+        self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+        self.push_status("Вкладка дублирована".to_string());
+    }
+}
+
+impl eframe::App for RustStudioApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut Frame) {
+        // Обрабатываем горячие клавиши.
+        self.handle_shortcuts(ctx);
+        // Автосохранение (периодическое).
+        self.tick_autosave();
+
+        // Применяем темную тему.
+        ctx.set_visuals(egui::Visuals::dark());
+
+        // ---- Меню (верхняя панель) ----
+        egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("RustStudio");
+                ui.separator();
+                let resp = ui.button("Файл");
+                if resp.clicked() {
+                    self.push_status("Меню Файл".to_string());
+                }
+                resp.on_hover_text("Меню «Файл» (Ctrl+S — сохранить)");
+                let resp = ui.button("Сохранить все");
+                if resp.clicked() {
+                    self.save_all();
+                }
+                resp.on_hover_text("Сохранить все открытые файлы (Ctrl+Alt+S)");
+                let resp = ui.button("Правка");
+                if resp.clicked() {
+                    self.push_status("Меню Правка".to_string());
+                }
+                resp.on_hover_text("Меню «Правка» (Ctrl+Z — отменить, Ctrl+Y — повторить)");
+                let resp = ui.button("Поиск");
+                if resp.clicked() {
+                    self.show_search = !self.show_search;
+                }
+                resp.on_hover_text("Поиск и замена (Ctrl+F / Ctrl+H)");
+                let resp = ui.button("Терминал");
+                if resp.clicked() {
+                    self.show_terminal = !self.show_terminal;
+                }
+                resp.on_hover_text("Встроенный терминал");
+                let resp = ui.button("Отладка");
+                if resp.clicked() {
+                    self.show_debugger = !self.show_debugger;
+                }
+                resp.on_hover_text("Панель отладчика (F5 — шаг, F10 — следующий шаг)");
+                let resp = ui.button("Тема");
+                if resp.clicked() {
+                    self.theme = if self.theme == Theme::default() {
+                        crate::theme::light_theme()
+                    } else {
+                        Theme::default()
+                    };
+                    self.persist_settings();
+                    self.push_status("Тема переключена".to_string());
+                }
+                resp.on_hover_text("Переключить тему (тёмная ↔ светлая)");
+                let resp = ui.button("Символы");
+                if resp.clicked() {
+                    self.show_symbols = !self.show_symbols;
+                }
+                resp.on_hover_text("Панель символов (Ctrl+Shift+O)");
+                let resp = ui.button("Закладки");
+                if resp.clicked() {
+                    self.show_bookmarks = !self.show_bookmarks;
+                }
+                resp.on_hover_text("Список закладок строк (Ctrl+B)");
+                let resp = ui.button("Задачи");
+                if resp.clicked() {
+                    self.show_tasks = !self.show_tasks;
+                }
+                resp.on_hover_text("Панель задач TODO/FIXME");
+                let resp = ui.button("Запустить");
+                if resp.clicked() {
+                    self.run_active_file();
+                }
+                resp.on_hover_text("Запустить активный файл в терминале");
+                let resp = ui.button("Обновить");
+                if resp.clicked() {
+                    self.refresh_tree();
+                    self.push_status("Обозреватель обновлён".to_string());
+                }
+                resp.on_hover_text("Обновить обозреватель файлов (перезагрузка дерева)");
+                let resp = ui.button("Свернуть");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::fold_all(doc);
+                    }
+                }
+                resp.on_hover_text("Свернуть все блоки (Ctrl+Alt+])");
+                let resp = ui.button("Автосб");
+                if resp.clicked() {
+                    self.autosave = !self.autosave;
+                    self.push_status(format!("Автосохранение: {}", self.autosave));
+                }
+                resp.on_hover_text("Автосохранение открытых файлов (Ctrl+Alt+A)");
+                let resp = ui.button("Автоотс");
+                if resp.clicked() {
+                    self.auto_indent = !self.auto_indent;
+                    self.push_status(format!("Авто-отступы: {}", self.auto_indent));
+                }
+                resp.on_hover_text("Авто-отступы по Enter (по умолчанию включены)");
+                let resp = ui.button("Парные");
+                if resp.clicked() {
+                    self.bracket_highlight = !self.bracket_highlight;
+                    self.push_status(format!("Подсветка парных скобок: {}", self.bracket_highlight));
+                }
+                resp.on_hover_text("Подсветка парных скобок под курсором (по умолчанию включена)");
+                let resp = ui.button("Слово");
+                if resp.clicked() {
+                    self.word_highlight_enabled = !self.word_highlight_enabled;
+                    self.push_status(format!("Подсветка слова под курсором: {}", self.word_highlight_enabled));
+                }
+                resp.on_hover_text("Подсветка всех совпадений слова под курсором (по умолчанию включена)");
+                let resp = ui.button("Просп.");
+                if resp.clicked() {
+                    self.trailing_ws_highlight = !self.trailing_ws_highlight;
+                    self.push_status(format!("Подсветка пробелов в конце строки: {}", self.trailing_ws_highlight));
+                }
+                resp.on_hover_text("Подсветка пробелов и табуляций в конце строки (по умолчанию включена)");
+                let resp = ui.button("Миник.");
+                if resp.clicked() {
+                    self.show_minimap = !self.show_minimap;
+                    self.push_status(format!("Миникарта: {}", self.show_minimap));
+                }
+                resp.on_hover_text("Включить / выключить миникарту (справа от редактора)");
+                let resp = ui.button("Лайт");
+                if resp.clicked() {
+                    self.cursor_line_highlight = !self.cursor_line_highlight;
+                    self.push_status(format!("Подсветка строки курсора: {}", self.cursor_line_highlight));
+                }
+                resp.on_hover_text("Подсветка строки курсора в редакторе и миникарте (по умолчанию включена)");
+                let resp = ui.button("Крошки");
+                if resp.clicked() {
+                    self.show_breadcrumbs = !self.show_breadcrumbs;
+                    self.push_status(format!("Хлебные крошки: {}", self.show_breadcrumbs));
+                }
+                resp.on_hover_text("Включить / выключить хлебные крошки над редактором (по умолчанию включены)");
+                let resp = ui.button("Св-ства");
+                if resp.clicked() {
+                    if self.selected_path.is_some() {
+                        self.show_properties = !self.show_properties;
+                        self.push_status(format!("Окно «Свойства」: {}", self.show_properties));
+                    } else {
+                        self.push_status("Сначала выберите файл или каталог".to_string());
+                    }
+                }
+                resp.on_hover_text("Открыть окно «Свойства」 выбранного файла (Ctrl+Alt+P)");
+                let resp = ui.button("Закр.");
+                if resp.clicked() {
+                    self.auto_close_brackets = !self.auto_close_brackets;
+                    self.push_status(format!("Автозакрытие скобок: {}", self.auto_close_brackets));
+                }
+                resp.on_hover_text("Автозакрытие скобок при вводе (по умолчанию включено)");
+                let resp = ui.button("Синхр.");
+                if resp.clicked() {
+                    self.sync_split_scroll = !self.sync_split_scroll;
+                    self.push_status(format!("Синхронная прокрутка сплита: {}", self.sync_split_scroll));
+                }
+                resp.on_hover_text("Синхронная прокрутка панели сплита с основной панелью (по умолчанию включена)");
+                let resp = ui.button("Git");
+                if resp.clicked() {
+                    self.show_git_status = !self.show_git_status;
+                    self.push_status(format!("Git-статусы: {}", self.show_git_status));
+                }
+                resp.on_hover_text("Включить / выключить Git-статусы файлов в обозревателе (по умолчанию включены)");
+                let resp = ui.button("Выдел.");
+                if resp.clicked() {
+                    self.minimap_selection_highlight = !self.minimap_selection_highlight;
+                    self.push_status(format!("Подсветка диапазона выделения в миникарте: {}", self.minimap_selection_highlight));
+                }
+                resp.on_hover_text("Подсветка диапазона выделения в миникарте (по умолчанию включена)");
+                let resp = ui.button("Область");
+                if resp.clicked() {
+                    self.minimap_viewport_highlight = !self.minimap_viewport_highlight;
+                    self.push_status(format!("Подсветка видимого диапазона в миникарте: {}", self.minimap_viewport_highlight));
+                }
+                resp.on_hover_text("Подсветка полосы видимого диапазона в миникарте (по умолчанию включена)");
+                let resp = ui.button("Скрыт.");
+                if resp.clicked() {
+                    self.show_hidden = !self.show_hidden;
+                    self.refresh_tree();
+                    self.push_status(format!("Скрытые файлы: {}", self.show_hidden));
+                }
+                resp.on_hover_text("Отобразить скрытые файлы и каталоги (начиная с «.»)");
+                let resp = ui.button("Форм.сб.");
+                if resp.clicked() {
+                    self.format_on_save = !self.format_on_save;
+                    self.push_status(format!("Форматирование при сохранении: {}", self.format_on_save));
+                }
+                resp.on_hover_text("Форматировать документ перед сохранением (по умолчанию выключено)");
+                let resp = ui.button("Авт.скр.");
+                if resp.clicked() {
+                    self.terminal_autoscroll = !self.terminal_autoscroll;
+                    self.push_status(format!("Авто-прокрутка терминала: {}", self.terminal_autoscroll));
+                }
+                resp.on_hover_text("Авто-прокрутка терминала к новым строкам (по умолчанию включена)");
+                let resp = ui.button("Чтение");
+                if resp.clicked() {
+                    let new_read_only = if let Some(doc) = self.documents.get_mut(self.active) {
+                        doc.set_read_only(!doc.is_read_only());
+                        doc.is_read_only()
+                    } else {
+                        false
+                    };
+                    self.push_status(format!("Режим чтения: {new_read_only}"));
+                }
+                resp.on_hover_text("Включить / выключить режим чтения активного файла");
+                let resp = ui.button("Нумер.");
+                if resp.clicked() {
+                    self.show_line_numbers = !self.show_line_numbers;
+                    self.push_status(format!("Номера строк: {}", self.show_line_numbers));
+                }
+                resp.on_hover_text("Включить / выключить номера строк в гуттере (по умолчанию включены)");
+                let resp = ui.button("Синт.");
+                if resp.clicked() {
+                    self.syntax_highlight = !self.syntax_highlight;
+                    self.push_status(format!("Подсветка синтаксиса: {}", self.syntax_highlight));
+                }
+                resp.on_hover_text("Подсветка синтаксиса в редакторе (по умолчанию включена)");
+                let resp = ui.button("Свопп.");
+                if resp.clicked() {
+                    self.show_fold_markers = !self.show_fold_markers;
+                    self.push_status(format!("Маркеры своппа в гуттере: {}", self.show_fold_markers));
+                }
+                resp.on_hover_text("Маркеры своппа в гуттере (▼/▶, по умолчанию включены)");
+                let resp = ui.button("Закл.");
+                if resp.clicked() {
+                    self.show_bookmark_markers = !self.show_bookmark_markers;
+                    self.push_status(format!("Маркеры закладок в гуттере: {}", self.show_bookmark_markers));
+                }
+                resp.on_hover_text("Маркеры закладок в гуттере (★, по умолчанию включены)");
+                let resp = ui.button("Т.иск.");
+                if resp.clicked() {
+                    if self.show_terminal {
+                        self.terminal_search = !self.terminal_search;
+                        if self.terminal_search {
+                            self.terminal_search_query.clear();
+                            self.terminal_search_index = 0;
+                        }
+                        self.push_status(format!("Поиск по истории терминала: {}", self.terminal_search));
+                    } else {
+                        self.push_status(format!("Сначала откройте терминал"));
+                    }
+                }
+                resp.on_hover_text("Поиск по истории команд терминала (Ctrl+R)");
+                let resp = ui.button("Очистить");
+                if resp.clicked() {
+                    if self.show_terminal {
+                        self.terminal.clear();
+                        self.push_status("История терминала очищена".to_string());
+                    } else {
+                        self.push_status("Сначала откройте терминал".to_string());
+                    }
+                }
+                resp.on_hover_text("Очистить историю команд терминала");
+                let resp = ui.button("По проекту");
+                if resp.clicked() {
+                    self.search_project_mode = !self.search_project_mode;
+                    self.push_status(format!("Поиск по проекту: {}", self.search_project_mode));
+                }
+                resp.on_hover_text("Поиск по всему проекту вместо активного файла");
+                let resp = ui.button("Символ.");
+                if resp.clicked() {
+                    self.show_symbol_picker = !self.show_symbol_picker;
+                    self.push_status(format!("Пиксер символов: {}", self.show_symbol_picker));
+                }
+                resp.on_hover_text("Быстрое открытие символа в активном файле (Ctrl+Shift+O)");
+                let resp = ui.button("Перем.");
+                if resp.clicked() {
+                    self.show_rename = !self.show_rename;
+                    if self.show_rename {
+                        // Предзаполнить поле именем слова под курсором.
+                        let new_value = self
+                            .documents
+                            .get(self.active)
+                            .and_then(|d| {
+                                let pos = d.selections().first().map(|s| s.start()).unwrap_or(0);
+                                let char_idx = d.text()[..pos.min(d.text().len())]
+                                    .chars()
+                                    .count();
+                                crate::editor::word_bounds(d.text(), char_idx).map(|(s, e)| {
+                                    d.text()
+                                        .chars()
+                                        .skip(s)
+                                        .take(e - s)
+                                        .collect::<String>()
+                                })
+                            })
+                            .unwrap_or_default();
+                        self.rename_value = new_value;
+                    }
+                    self.push_status(format!("Переименование символа: {}", self.show_rename));
+                }
+                resp.on_hover_text("Переименовать символ под курсором (F2)");
+                let resp = ui.button("Развернуть");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::unfold_all(doc);
+                    }
+                }
+                resp.on_hover_text("Развернуть все блоки (Ctrl+Alt+[)");
+                let resp = ui.button("Ориент.");
+                if resp.clicked() {
+                    self.toggle_split_orientation();
+                    self.push_status(
+                        format!(
+                            "Ориентация сплита: {}",
+                            if self.split_vertical { "вертикальная" } else { "горизонтальная" }
+                        )
+                        .to_string(),
+                    );
+                }
+                resp.on_hover_text("Переключить ориентацию сплита-редактора (Ctrl+Alt+V)");
+                // Кнопка переключения сплит-редактора (активное состояние
+                // подсвечивается акцентным цветом).
+                let text_color = self.theme.text;
+                let accent = self.theme.accent;
+                let active_bg = accent.linear_multiply(0.2);
+                let resp = ui.button(
+                    egui::RichText::new("Сплит")
+                        .small()
+                        .color(if self.split_active { accent } else { text_color }),
+                );
+                if resp.clicked() {
+                    if self.split_active {
+                        self.split_active = false;
+                        self.push_status("Сплит-редактор отключён".to_string());
+                    } else {
+                        self.split_active = true;
+                        self.push_status("Сплит-редактор включён".to_string());
+                    }
+                }
+                if self.split_active {
+                    ui.painter().rect_filled(resp.rect, 0.0, active_bg);
+                }
+                resp.on_hover_text("Включить / выключить сплит-редактор (Ctrl+Alt+\\)");
+                let resp = ui.button("Перенос");
+                if resp.clicked() {
+                    self.word_wrap = !self.word_wrap;
+                    self.persist_settings();
+                    self.push_status(format!("Перенос строк: {}", self.word_wrap));
+                }
+                resp.on_hover_text("Перенос строк в редакторе");
+                let resp = ui.button("Формат");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::format_document(doc);
+                        doc.mark_dirty();
+                        self.push_status("Документ отформатирован".to_string());
+                    }
+                }
+                resp.on_hover_text("Форматировать документ (Ctrl+Shift+F)");
+                let resp = ui.button("Дубль");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::duplicate_lines(doc);
+                    }
+                }
+                resp.on_hover_text("Дублировать строки под курсорами (Ctrl+D)");
+                let resp = ui.button("Удал");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::delete_lines(doc);
+                    }
+                }
+                resp.on_hover_text("Удалить строки под курсорами (Ctrl+Shift+K)");
+                let resp = ui.button("Вверх");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        if !doc.move_line_up() {
+                            self.push_status("Невозможно переместить строку вверх".to_string());
+                        }
+                    }
+                }
+                resp.on_hover_text("Переместить строки вверх (Alt+↑)");
+                let resp = ui.button("Вниз");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        if !doc.move_line_down() {
+                            self.push_status("Невозможно переместить строку вниз".to_string());
+                        }
+                    }
+                }
+                resp.on_hover_text("Переместить строки вниз (Alt+↓)");
+                let resp = ui.button("Коп↑");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        if !doc.copy_line_up() {
+                            self.push_status("Невозможно скопировать строку вверх".to_string());
+                        }
+                    }
+                }
+                resp.on_hover_text("Скопировать строку вверх (Ctrl+Shift+↑)");
+                let resp = ui.button("Коп↓");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        if !doc.copy_line_down() {
+                            self.push_status("Невозможно скопировать строку вниз".to_string());
+                        }
+                    }
+                }
+                resp.on_hover_text("Скопировать строку вниз (Ctrl+Shift+↓)");
+                let resp = ui.button("Ком");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::toggle_line_comments(doc);
+                    }
+                }
+                resp.on_hover_text("Переключить комментарий строк под курсорами (Ctrl+/)");
+                let resp = ui.button("+Отс");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::indent_lines(doc, 1);
+                    }
+                }
+                resp.on_hover_text("Увеличить отступ строк под курсорами (Ctrl+])");
+                let resp = ui.button("−Отс");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::indent_lines(doc, -1);
+                    }
+                }
+                resp.on_hover_text("Уменьшить отступ строк под курсорами (Ctrl+[)");
+                let resp = ui.button("След");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        if !editor::add_next_occurrence(doc) {
+                            self.push_status("Нет совпадений слова под курсором".to_string());
+                        }
+                    }
+                }
+                resp.on_hover_text("Добавить следующее совпадение слова в выделение (Ctrl+Shift+D)");
+                let resp = ui.button("Своп");
+                if resp.clicked() {
+                    if let Some(doc) = self.active_doc_mut() {
+                        if let Some(sel) = doc.selections().first() {
+                            editor::toggle_fold_at(doc, sel.start());
+                        }
+                    }
+                }
+                resp.on_hover_text("Свернуть / развернуть блок в строке курсора (Ctrl+Shift+[)");
+                let resp = ui.button("Строка");
+                if resp.clicked() {
+                    self.show_goto = true;
+                }
+                resp.on_hover_text("Перейти к строке (Ctrl+G)");
+                let resp = ui.button("Новая");
+                if resp.clicked() {
+                    self.start_new_file();
+                }
+                resp.on_hover_text("Создать новый файл (Ctrl+N)");
+                let resp = ui.button("Открыть");
+                if resp.clicked() {
+                    self.show_quick_open = true;
+                }
+                resp.on_hover_text("Быстрое открытие файла (Ctrl+P)");
+                let resp = ui.button("Палитра");
+                if resp.clicked() {
+                    self.show_palette = true;
+                }
+                resp.on_hover_text("Палитра команд (Ctrl+Shift+P)");
+                let resp = ui.button("Сохр");
+                if resp.clicked() {
+                    self.save_active();
+                }
+                resp.on_hover_text("Сохранить активный файл (Ctrl+S)");
+                let resp = ui.button("Закрыть");
+                if resp.clicked() {
+                    self.request_close(self.active);
+                }
+                resp.on_hover_text("Закрыть активную вкладку (Ctrl+W)");
+                let resp = ui.button("Закрыть-все");
+                if resp.clicked() {
+                    self.close_all_tabs();
+                }
+                resp.on_hover_text("Закрыть все вкладки (оставить одну, Ctrl+Alt+W)");
+                let resp = ui.button("Дубл.");
+                if resp.clicked() {
+                    self.duplicate_tab(self.active);
+                }
+                resp.on_hover_text("Дублировать активную вкладку");
+                let resp = ui.button("Сохр.к.");
+                if resp.clicked() {
+                    self.push_status("Сохранить как…".to_string());
+                }
+                resp.on_hover_text("Сохранить активный файл как (Ctrl+Shift+S)");
+                if ui.button("+Ш").clicked() {
+                    self.font_size = (self.font_size + 1.0).min(28.0);
+                    self.persist_settings();
+                    self.push_status(format!("Шрифт: {:.0}", self.font_size));
+                }
+                if ui.button("−Ш").clicked() {
+                    self.font_size = (self.font_size - 1.0).max(10.0);
+                    self.persist_settings();
+                    self.push_status(format!("Шрифт: {:.0}", self.font_size));
+                }
+            });
+        });
+
+        // ---- Хлебные крошки (кликабельные — клик переходит к строке) ----
+        if self.show_breadcrumbs {
+            if let Some(doc) = self.active_doc() {
+            let crumbs = pyintel::breadcrumbs(doc.text(), self.editor_state.scroll_row);
+            if !crumbs.is_empty() {
+                let mut jump_row: Option<usize> = None;
+                egui::TopBottomPanel::top("breadcrumbs").show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, c) in crumbs.iter().enumerate() {
+                            if i > 0 {
+                                ui.label(" › ");
+                            }
+                            // Последняя крошка подсвечивается, остальные — кликабельны.
+                            let last = i == crumbs.len() - 1;
+                            if ui
+                                .selectable_label(
+                                    last,
+                                    format!("{}{}", c.0, if last { " ●" } else { "" }),
+                                )
+                                .clicked()
+                            {
+                                jump_row = Some(c.1);
+                            }
+                        }
+                    });
+                });
+                // Клик — переход к строке крошки.
+                if let Some(row) = jump_row {
+                    self.jump_to_row(row + 1);
+                }
+            }
+            }
+        }
+
+        // ---- Панель поиска/замены ----
+        if self.show_search {
+            egui::TopBottomPanel::top("search_panel")
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Поиск:");
+                        let mut q = self.search_panel.query.clone();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut q).desired_width(200.0))
+                            .changed()
+                        {
+                            self.search_panel.query = q;
+                        }
+                        ui.checkbox(&mut self.search_panel.options.case_insensitive, "Агл");
+                        ui.checkbox(&mut self.search_panel.options.use_regex, "Regex");
+                        ui.checkbox(&mut self.search_panel.options.whole_word, "Слово");
+                        ui.checkbox(&mut self.search_project_mode, "По проекту");
+                        if ui.button("Найти").clicked() {
+                            self.run_search();
+                        }
+                        if ui.button("Следующее").clicked() {
+                            self.next_match(false);
+                        }
+                        if ui.button("Предыдущее").clicked() {
+                            self.next_match(true);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Замена:");
+                        let mut r = self.search_panel.replacement.clone();
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut r).desired_width(200.0))
+                            .changed()
+                        {
+                            self.search_panel.replacement = r;
+                        }
+                        if ui.button("Заменить").clicked() {
+                            self.run_replace();
+                        }
+                        if ui.button("Заменить все").clicked() {
+                            self.replace_all_project();
+                        }
+                    });
+                    // Список результатов поиска с кликом-переходом.
+                    if !self.search_results.is_empty() {
+                        ui.separator();
+                        ui.label(format!("Найдено: {}", self.search_results.len()));
+                        // Клонируем результаты — клики вызывают &mut self.
+                        let results = self.search_results.clone();
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                for m in &results {
+                                    let short = short_path(&self.root, &m.path);
+                                    let label = format!("{}:{}  {}", short, m.row, truncate(&m.text, 60));
+                                    if ui.selectable_label(false, label).clicked() {
+                                        self.jump_to_search_match(m);
+                                    }
+                                }
+                            });
+                    }
+                });
+        }
+
+        // ---- Панель слева: обозреватель файлов ----
+        egui::SidePanel::left("explorer")
+            .resizable(true)
+            .default_width(220.0)
+            .show(ctx, |ui| {
+                ui.heading("Обозреватель");
+                ui.horizontal(|ui| {
+                    if ui.small_button("＋Ф").clicked() {
+                        self.start_new_file();
+                    }
+                    if ui.small_button("＋Д").clicked() {
+                        self.start_new_dir();
+                    }
+                    if ui.small_button("Переим").clicked() {
+                        self.start_rename();
+                    }
+                    if ui.small_button("🗑").clicked() {
+                        self.delete_selected();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Фильтр").small().color(self.theme.hint));
+                    let mut filter = self.explorer_filter.clone();
+                    egui::TextEdit::singleline(&mut filter)
+                        .desired_width(140.0)
+                        .show(ui);
+                    self.explorer_filter = filter;
+                });
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.render_file_tree(ui);
+                });
+            });
+
+        // ---- Быстрое открытие файлов (Ctrl+P) ----
+        if self.show_quick_open {
+            // Сначала соберём данные без ссылок на self (чтобы не конфликтовали
+            // взаимные захваты приложений в UI-closure).
+            let panel_color = self.theme.panel_background;
+            let muted_color = self.theme.hint;
+            let accent_color = self.theme.accent;
+            let text_color = self.theme.text;
+            let mut query = self.quick_open_query.clone();
+            let page = self.quick_open_page;
+            let index = self.quick_open_index;
+            let mut all = self.recent_files.clone();
+            for p in crate::filetree::list_files(&self.root) {
+                if !all.contains(&p) {
+                    all.push(p);
+                }
+            }
+            let matches = filter_files_by_name(&all, &query);
+            let per_page = 10;
+            let start = page * per_page;
+
+            // Утилиты: определение иконки по расширению.
+            let icon_for = |p: &PathBuf| -> String {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match ext.as_str() {
+                    "rs" => "🦀",
+                    "py" => "🐍",
+                    "js" | "ts" => "📜",
+                    "json" => "⚙️",
+                    "md" => "📝",
+                    "toml" => "📋",
+                    "txt" => "📄",
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => "🖼️",
+                    _ => "📄",
+                }
+                .to_string()
+            };
+
+            // Результат UI: новая строка запроса и выбранный путь.
+            let mut new_query: Option<String> = None;
+            let mut new_page: Option<usize> = None;
+            let mut new_index: Option<usize> = None;
+            let mut chosen: Option<PathBuf> = None;
+            let mut close = false;
+
+            egui::TopBottomPanel::top("quick_open")
+                .frame(egui::Frame::new().fill(panel_color))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.heading(" Быстрое открытие  ");
+                        ui.label(
+                            egui::RichText::new("Ctrl+P — поиск, ↑↓ — выбор, Enter — открыть")
+                                .small()
+                                .color(muted_color),
+                        );
+                    });
+                    ui.separator();
+
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // Навигация стрелками по списку.
+                    let nav = if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        Some(1)
+                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        Some(-1)
+                    } else {
+                        None
+                    };
+                    if let Some(delta) = nav {
+                        if !matches.is_empty() {
+                            new_index = Some(((index as i64 + delta).rem_euclid(matches.len() as i64)) as usize);
+                        }
+                    }
+                    egui::TextEdit::singleline(&mut query)
+                        .id(egui::Id::new("quick_open_input"))
+                        .vertical_align(egui::Align::Center)
+                        .show(ui);
+                    if enter && index < matches.len() {
+                        if let Some(p) = matches.get(index) {
+                            chosen = Some(p.clone());
+                        }
+                    }
+                    new_query = Some(query.clone());
+
+                    if start < matches.len() {
+                        let end = ((page + 1) * per_page).min(matches.len());
+                        for (i, p) in matches.iter().enumerate().skip(start).take(end - start) {
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let label = format!("{} {}", icon_for(p), name);
+                            let active = i == index;
+                            ui.set_min_height(ROW_HEIGHT + 4.0);
+                            let rich = egui::RichText::new(&label)
+                                .monospace()
+                                .color(if active { accent_color } else { text_color });
+                            let rich = if active { rich.strong() } else { rich };
+                            let resp = ui.label(rich);
+                            if resp.clicked() {
+                                new_query = Some(query.clone());
+                                new_index = Some(i);
+                                chosen = matches.get(i).cloned();
+                            }
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Совпадений: {}", matches.len()))
+                                    .small()
+                                    .color(muted_color),
+                            );
+                            ui.add_space(8.0);
+                            if ui.small_button("◀").clicked() && page > 0 {
+                                new_page = Some(page - 1);
+                                new_index = Some(0);
+                            }
+                            if ui.small_button("▶").clicked()
+                                && (page + 1) * per_page < matches.len()
+                            {
+                                new_page = Some(page + 1);
+                                new_index = Some(0);
+                            }
+                            ui.add_space(8.0);
+                            if ui.small_button("✕").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                });
+
+            // Применение результатов.
+            if close {
+                self.show_quick_open = false;
+            }
+            if let Some(q) = new_query {
+                self.quick_open_query = q;
+            }
+            if let Some(pg) = new_page {
+                self.quick_open_page = pg;
+            }
+            if let Some(ix) = new_index {
+                self.quick_open_index = ix;
+            }
+            if let Some(p) = chosen {
+                self.quick_open_page = 0;
+                self.show_quick_open = false;
+                let _ = self.open_file(&p);
+            }
+        }
+
+        // ---- Палитра команд (Ctrl+Shift+P) ----
+        if self.show_palette {
+            let panel_color = self.theme.panel_background;
+            let muted_color = self.theme.hint;
+            let accent_color = self.theme.accent;
+            let text_color = self.theme.text;
+            let mut query = self.palette_query.clone();
+            let index = self.palette_index;
+            let commands = self.palette_commands(&query);
+
+            let mut new_query: Option<String> = None;
+            let mut new_index: Option<usize> = None;
+            let mut chosen: Option<usize> = None;
+            let mut close = false;
+
+            egui::TopBottomPanel::top("command_palette")
+                .frame(egui::Frame::new().fill(panel_color))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.heading(" Палитра команд  ");
+                        ui.label(
+                            egui::RichText::new("Ctrl+Shift+P — список действий, Enter — выполнить")
+                                .small()
+                                .color(muted_color),
+                        );
+                    });
+                    ui.separator();
+
+                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    // Навигация стрелками по списку команд.
+                    let nav = if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        Some(1)
+                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        Some(-1)
+                    } else {
+                        None
+                    };
+                    if let Some(delta) = nav {
+                        if !commands.is_empty() {
+                            new_index =
+                                Some(((index as i64 + delta).rem_euclid(commands.len() as i64)) as usize);
+                        }
+                    }
+                    egui::TextEdit::singleline(&mut query)
+                        .id(egui::Id::new("palette_input"))
+                        .vertical_align(egui::Align::Center)
+                        .show(ui);
+                    if enter && index < commands.len() {
+                        chosen = Some(index);
+                    }
+                    new_query = Some(query.clone());
+
+                    if index < commands.len() {
+                        for (i, cmd) in commands.iter().enumerate() {
+                            let active = i == index;
+                            ui.set_min_height(ROW_HEIGHT + 4.0);
+                            let resp = ui.label(
+                                egui::RichText::new(cmd.label())
+                                    .monospace()
+                                    .color(if active { accent_color } else { text_color }),
+                            );
+                            if resp.clicked() {
+                                new_index = Some(i);
+                                chosen = Some(i);
+                            }
+                        }
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Команд: {}", commands.len()))
+                                    .small()
+                                    .color(muted_color),
+                            );
+                            ui.add_space(8.0);
+                            if ui.small_button("✕").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                });
+
+            if close {
+                self.show_palette = false;
+            }
+            if let Some(q) = new_query {
+                self.palette_query = q;
+            }
+            if let Some(ix) = new_index {
+                self.palette_index = ix;
+            }
+            if let Some(idx) = chosen {
+                self.show_palette = false;
+                if let Some(cmd) = commands.get(idx) {
+                    self.run_palette_command(*cmd);
+                }
+            }
+        }
+
+        // ---- Центральная панель: вкладки + редактор ----
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.render_tab_bar(ui);
+            ui.separator();
+            if self.split_active {
+                self.render_split_editor(ui);
+            } else {
+                self.render_editor(ui);
+            }
+        });
+
+        // ---- Миникарта (справа) ----
+        if self.show_minimap {
+            if let Some(doc) = self.active_doc() {
+            let mm = editor::minimap_data(doc, &self.theme);
+            egui::SidePanel::right("minimap")
+                .resizable(true)
+                .default_width(60.0)
+                .show(ctx, |ui| {
+                    ui.heading("Миникарта");
+                    self.render_minimap(ui, &mm);
+                });
+        }
+
+        }
+
+        // ---- Панель символов (справа) ----
+        if self.show_symbols {
+            if let Some(doc) = self.active_doc() {
+                let symbols = pyintel::symbols(doc.text());
+                egui::SidePanel::right("symbols")
+                    .resizable(true)
+                    .default_width(220.0)
+                    .show(ctx, |ui| {
+                        ui.heading("Символы");
+                        // Поле фильтра.
+                        let filter = std::mem::take(&mut self.symbols_filter);
+                        egui::TextEdit::singleline(&mut self.symbols_filter)
+                            .hint_text("Фильтр по названию")
+                            .show(ui);
+                        // Применяем фильтр (case-insensitive, без учёта регистра).
+                        let filtered: Vec<_> = symbols
+                            .iter()
+                            .filter(|s| {
+                                filter.is_empty()
+                                    || s.name.to_lowercase().contains(&filter.to_lowercase())
+                            })
+                            .collect();
+                        let _ = filter;
+                        if filtered.is_empty() && !symbols.is_empty() {
+                            ui.label("Символы не найдены");
+                        } else if symbols.is_empty() {
+                            ui.label("Символы не найдены");
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(400.0)
+                            .show(ui, |ui| {
+                                for s in &filtered {
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            format!("{} {} (строка {})", s.kind, s.name, s.row),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.jump_to_row(s.row);
+                                    }
+                                }
+                            });
+                    });
+            }
+        }
+
+        // ---- Панель закладок (справа) ----
+        if self.show_bookmarks {
+            let bookmarks = self.bookmarks.clone();
+            let root = self.root.clone();
+            let hint_color = self.theme.hint;
+            let mut clicked_idx: Option<usize> = None;
+            let mut nav: Option<bool> = None;
+            let mut remove_current = false;
+            egui::SidePanel::right("bookmarks")
+                .resizable(true)
+                .default_width(210.0)
+                .show(ctx, |ui| {
+                    ui.heading(format!("Закладки ({})", bookmarks.len()));
+                    // Фильтр закладок по тексту (без учёта регистра).
+                    let filter = self.bookmarks_filter.to_lowercase();
+                    ui.horizontal(|ui| {
+                        let resp = ui.text_edit_singleline(&mut self.bookmarks_filter);
+                        resp.on_hover_text("Поиск по закладкам");
+                        if ui.small_button("✕").clicked() {
+                            self.bookmarks_filter.clear();
+                        }
+                    });
+                    if bookmarks.is_empty() {
+                        ui.label("Закладки отсутствуют");
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Ctrl+B — добавить в строке")
+                                .small()
+                                .color(hint_color),
+                        );
+                    } else {
+                        let visible: Vec<(usize, &Bookmark)> = bookmarks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, bm)| {
+                                filter.is_empty()
+                                    || short_path(&root, &bm.path).to_lowercase().contains(&filter)
+                                    || bm.label.to_lowercase().contains(&filter)
+                            })
+                            .map(|(i, bm)| (i, bm))
+                            .collect();
+                        if visible.is_empty() {
+                            ui.label("Закладки не найдены");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(400.0)
+                                .show(ui, |ui| {
+                                    for (i, bm) in visible {
+                                        let resp = ui.selectable_label(
+                                            false,
+                                            format!(
+                                                "★ {}:{}  {}",
+                                                short_path(&root, &bm.path),
+                                                bm.row,
+                                                bm.label
+                                            ),
+                                        );
+                                        if resp.clicked() {
+                                            clicked_idx = Some(i);
+                                        }
+                                    }
+                                });
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("↑").clicked() {
+                                nav = Some(false);
+                            }
+                            if ui.small_button("↓").clicked() {
+                                nav = Some(true);
+                            }
+                            if ui.small_button("✕").clicked() {
+                                remove_current = true;
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new("Alt+B / Alt+Shift+B — навигация")
+                                .small()
+                                .color(hint_color),
+                        );
+                    }
+                });
+
+            // Применение действий после UI (без конфликта заимствования).
+            if let Some(dir) = nav {
+                self.jump_bookmark(dir);
+            }
+            if remove_current {
+                self.remove_bookmark_at_cursor();
+            }
+            if let Some(i) = clicked_idx {
+                if let Some(bm) = bookmarks.get(i).cloned() {
+                    if self.open_file(&bm.path).is_err() {
+                        self.push_status("Ошибка открытия закладки".to_string());
+                    } else if let Some(doc) = self.active_doc_mut() {
+                        editor::set_single_cursor(
+                            doc,
+                            doc.rowcol_to_index(bm.row.saturating_sub(1), 0),
+                        );
+                        self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+                        self.editor_state.scroll_row = 0;
+                        self.editor_state.scroll_col = 0;
+                    }
+                }
+            }
+        }
+
+        // ---- Панель задач (TODO/FIXME в открытых файлах) ----
+        if self.show_tasks {
+            let mut tasks: Vec<(usize, usize, String)> = Vec::new();
+            for (i, doc) in self.documents.iter().enumerate() {
+                for (row, line) in doc.text().lines().enumerate() {
+                    let upper = line.to_uppercase();
+                    if upper.contains("TODO") || upper.contains("FIXME") {
+                        tasks.push((i, row + 1, line.trim().to_string()));
+                    }
+                }
+            }
+            let mut clicked: Option<usize> = None;
+            egui::SidePanel::right("tasks")
+                .resizable(true)
+                .default_width(240.0)
+                .show(ctx, |ui| {
+                    ui.heading(format!("Задачи ({})", tasks.len()));
+                    // Фильтр задач по тексту (без учёта регистра).
+                    let filter = self.tasks_filter.to_lowercase();
+                    ui.horizontal(|ui| {
+                        let resp = ui.text_edit_singleline(&mut self.tasks_filter);
+                        resp.on_hover_text("Поиск по задачам");
+                        if ui.small_button("✕").clicked() {
+                            self.tasks_filter.clear();
+                        }
+                    });
+                    if tasks.is_empty() {
+                        ui.label("TODO/FIXME не найдены");
+                    } else {
+                        let visible: Vec<(usize, &(usize, usize, String))> = tasks
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (_, _, text))| {
+                                filter.is_empty() || text.to_lowercase().contains(&filter)
+                            })
+                            .map(|(i, t)| (i, t))
+                            .collect();
+                        if visible.is_empty() {
+                            ui.label("Задачи не найдены");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(400.0)
+                                .show(ui, |ui| {
+                                    for (i, (doc_idx, row, text)) in visible {
+                                        let doc_path = self.documents[*doc_idx]
+                                            .path()
+                                            .map(|p| p.to_path_buf())
+                                            .unwrap_or_default();
+                                        let resp = ui.selectable_label(
+                                            false,
+                                            format!(
+                                                "{}:{} — {}",
+                                                short_path(&self.root, &doc_path),
+                                                row,
+                                                text
+                                            ),
+                                        );
+                                        if resp.clicked() {
+                                            // Возврат к индексу в полном списке задач.
+                                            clicked = Some(i);
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                });
+            if let Some(i) = clicked {
+                if let Some((doc_idx, row, _)) = tasks.get(i).cloned() {
+                    self.active = doc_idx;
+                    if let Some(doc) = self.active_doc_mut() {
+                        editor::set_single_cursor(doc, doc.rowcol_to_index(row.saturating_sub(1), 0));
+                        self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+                        self.editor_state.scroll_row = 0;
+                        self.editor_state.scroll_col = 0;
+                    }
+                }
+            }
+        }
+
+        // ---- Окно «Свойства」 ----
+        if self.show_properties {
+            if let Some(path) = self.properties_path.clone() {
+            let props = self.collect_properties(&path);
+            let mut open = true;
+            egui::Window::new("Свойства")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    for (k, v) in &props {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(k).small().color(self.theme.hint));
+                            ui.label(egui::RichText::new(v).monospace());
+                        });
+                    }
+                    ui.separator();
+                    if ui.button("Закрыть").clicked() {
+                        open = false;
+                    }
+                });
+            if !open {
+                self.properties_path = None;
+            }
+            }
+        }
+
+        // ---- Подтверждение закрытия вкладки с несохранёнными изменениями ----
+        if let Some(idx) = self.pending_close {
+            let mut action = 0u8;
+            egui::Window::new("Закрыть вкладку")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Документ содержит несохранённые изменения.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить и закрыть").clicked() {
+                            action = 1;
+                        }
+                        if ui.button("Не сохранять").clicked() {
+                            action = 2;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            action = 3;
+                        }
+                    });
+                });
+            match action {
+                1 => {
+                    self.save_document_index(idx);
+                    self.close_document(idx);
+                }
+                2 => self.close_document(idx),
+                _ => {}
+            }
+            self.pending_close = None;
+        }
+
+        // ---- Окно создания/переименования в обозревателе ----
+        if let Some(prompt) = self.explorer_prompt.clone() {
+            let mut text = prompt.initial.clone();
+            let mut confirmed = false;
+            egui::Window::new(&prompt.title)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label("Относительно каталога:");
+                    ui.label(prompt.base.display().to_string());
+                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(280.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("Подтвердить").clicked() {
+                            confirmed = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            confirmed = false;
+                        }
+                    });
+                });
+            if confirmed {
+                self.apply_explorer_prompt(&text, prompt);
+            }
+            self.explorer_prompt = None;
+        }
+
+        // ---- Окно «Перейти к строке» (Ctrl+G) ----
+        if self.show_goto {
+            let mut open = self.show_goto;
+            let mut line_text = String::new();
+            egui::Window::new("Перейти к строке")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut line_text).desired_width(120.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("Перейти").clicked() {
+                            if let Ok(n) = line_text.trim().parse::<usize>() {
+                                if self.documents.get(self.active).is_some() {
+                                    self.jump_to_row(n);
+                                }
+                            }
+                            open = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+            self.show_goto = open;
+        }
+
+        // ---- Быстрое открытие символа (Ctrl+Shift+O) ----
+        if self.show_symbol_picker {
+            let mut open = self.show_symbol_picker;
+            let symbols = self
+                .active_doc()
+                .map(|d| pyintel::symbols(d.text()))
+                .unwrap_or_default();
+            let mut sel = 0usize;
+            egui::Window::new("Символы файла")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if symbols.is_empty() {
+                        ui.label("Символы не найдены");
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for (i, s) in symbols.iter().enumerate() {
+                                if ui
+                                    .selectable_label(i == sel, format!("{} {} (строка {})", s.kind, s.name, s.row))
+                                    .clicked()
+                                {
+                                    sel = i;
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Назад").clicked() {
+                            sel = sel.saturating_sub(1);
+                        }
+                        if ui.button("Вперёд").clicked() {
+                            if sel + 1 < symbols.len() {
+                                sel += 1;
+                            }
+                        }
+                        if ui.button("Перейти").clicked() {
+                            if let Some(s) = symbols.get(sel) {
+                                self.jump_to_row(s.row);
+                            }
+                            open = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            open = false;
+                        }
+                    });
+                    // Навигация стрелками.
+                    let nav = if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        sel = sel.saturating_sub(1);
+                        true
+                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        if sel + 1 < symbols.len() {
+                            sel += 1;
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    let _ = nav;
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(s) = symbols.get(sel) {
+                            self.jump_to_row(s.row);
+                        }
+                        open = false;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        open = false;
+                    }
+                });
+            self.show_symbol_picker = open;
+        }
+
+        // ---- Переименование символа (F2) ----
+        if self.show_rename {
+            let mut open = self.show_rename;
+            let mut new_name = self.rename_value.clone();
+            egui::Window::new("Переименовать символ")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut new_name)
+                            .desired_width(240.0),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Переименовать").clicked() {
+                            if let Some(doc) = self.active_doc_mut() {
+                                if crate::editor::rename_symbol(doc, new_name.trim()) {
+                                    self.push_status(format!(
+                                        "Символ переименован в «{}»",
+                                        new_name.trim()
+                                    ));
+                                } else {
+                                    self.push_status(
+                                        "Переименовать нельзя: нет слова под курсором"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            open = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            open = false;
+                        }
+                    });
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(doc) = self.active_doc_mut() {
+                            if crate::editor::rename_symbol(doc, new_name.trim()) {
+                                self.push_status(format!(
+                                    "Символ переименован в «{}»",
+                                    new_name.trim()
+                                ));
+                            }
+                        }
+                        open = false;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        open = false;
+                    }
+                });
+            self.show_rename = open;
+            self.rename_value = new_name;
+        }
+
+        // ---- Автодополнение (окно) ----
+        if self.completion_open {
+            let mut open = self.completion_open;
+            egui::Window::new("Автодополнение")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let mut sel = self.completion_selected;
+                    egui::ScrollArea::vertical()
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            if let Some(doc) = self.active_doc() {
+                                let pos = doc
+                                    .selections()
+                                    .first()
+                                    .map(|s| s.start())
+                                    .unwrap_or(0);
+                                for (i, c) in pyintel::completions_at(doc.text(), pos)
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    let label = format!("{} — {}", c.label, c.detail);
+                                    if ui.selectable_label(i == sel, label).clicked() {
+                                        sel = i;
+                                    }
+                                }
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        if ui.button("Вставить").clicked() {
+                            self.completion_selected = sel;
+                            self.apply_completion();
+                            open = false;
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+            self.completion_open = open;
+        }
+
+        // ---- Терминал ----
+        if self.show_terminal {
+            egui::TopBottomPanel::bottom("terminal")
+                .resizable(true)
+                .default_height(180.0)
+                .show(ctx, |ui| {
+                    ui.heading("Терминал");
+                    // Кнопка очистки истории команд.
+                    let resp = ui.small_button("Очистить");
+                    if resp.clicked() {
+                        self.terminal.history.clear();
+                        self.terminal.history_pos = 0;
+                        self.push_status("История терминала очищена".to_string());
+                    }
+                    resp.on_hover_text("Очистить историю команд терминала");
+                    ui.separator();
+                    self.render_terminal(ui);
+                });
+        }
+
+        // ---- Отладчик ----
+        if self.show_debugger {
+            egui::SidePanel::right("debugger")
+                .resizable(true)
+                .default_width(240.0)
+                .show(ctx, |ui| {
+                    ui.heading("Отладчик");
+                    self.render_debugger(ui);
+                });
+        }
+
+        // ---- Строка состояния ----
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(doc) = self.active_doc() {
+                    let (row, col) = match doc.selections().first() {
+                        Some(s) => doc.char_index_to_rowcol_pub(s.start()),
+                        None => (0, 0),
+                    };
+                    ui.label(format!("Строка {row}, Столбец {col}"));
+                    // Если есть выделение, показываем его диапазон.
+                    let sel_range_info = doc.selections().first().and_then(|s| {
+                        if s.start() != s.end() {
+                            let (sr, sc) = doc.char_index_to_rowcol_pub(s.start());
+                            let (er, ec) = doc.char_index_to_rowcol_pub(s.end());
+                            Some(format!(
+                                "Выделено: {}:{}–{}:{}",
+                                sr + 1, sc + 1, er + 1, ec + 1
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(info) = sel_range_info {
+                        ui.separator();
+                        ui.label(info);
+                    }
+                    let cursors = doc.selections().len();
+                    if cursors > 1 {
+                        ui.separator();
+                        ui.label(format!("Курсоров: {cursors}"));
+                    }
+                    if doc.is_dirty() {
+                        ui.separator();
+                        ui.label("● Несохранён");
+                    }
+                    ui.separator();
+                    let chars = doc.text().chars().count();
+                    ui.label(format!("Строк: {}, Символов: {chars}", doc.line_count()));
+                    ui.separator();
+                    ui.label(format!("Вкладок: {}", self.documents.len()));
+                    if let Some(path) = doc.path() {
+                        ui.separator();
+                        let lang = match path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                            .as_deref()
+                        {
+                            Some("py") => "Python",
+                            Some("rs") => "Rust",
+                            Some("js") => "JavaScript",
+                            Some("ts") => "TypeScript",
+                            Some("json") => "JSON",
+                            Some("md") => "Markdown",
+                            Some("toml") => "TOML",
+                            Some("txt") => "Text",
+                            _ => "Text",
+                        };
+                        ui.label(lang);
+                        ui.label(path.display().to_string());
+                    }
+                }
+                if let Some(msg) = self.status_messages.back() {
+                    ui.separator();
+                    ui.label(msg.clone());
+                }
+                // Кнопки переключения панелей в статусной строке.
+                // Активная кнопка подсвечивается акцентным цветом.
+                ui.separator();
+                let text_color = self.theme.text;
+                let accent = self.theme.accent;
+                let active_bg = accent.linear_multiply(0.2);
+                let resp = ui.button(
+                    egui::RichText::new("Терм")
+                        .small()
+                        .color(if self.show_terminal { accent } else { text_color }),
+                );
+                if resp.clicked() {
+                    self.show_terminal = !self.show_terminal;
+                }
+                                if self.show_terminal {
+                    ui.painter().rect_filled(resp.rect, 0.0, active_bg);
+                }resp.on_hover_text("Переключить терминал");
+
+                let resp = ui.button(
+                    egui::RichText::new("Отл")
+                        .small()
+                        .color(if self.show_debugger { accent } else { text_color }),
+                );
+                if resp.clicked() {
+                    self.show_debugger = !self.show_debugger;
+                }
+                                if self.show_debugger {
+                    ui.painter().rect_filled(resp.rect, 0.0, active_bg);
+                }resp.on_hover_text("Переключить панель отладчика");
+
+                let resp = ui.button(
+                    egui::RichText::new("Сим")
+                        .small()
+                        .color(if self.show_symbols { accent } else { text_color }),
+                );
+                if resp.clicked() {
+                    self.show_symbols = !self.show_symbols;
+                }
+                                if self.show_symbols {
+                    ui.painter().rect_filled(resp.rect, 0.0, active_bg);
+                }resp.on_hover_text("Переключить панель символов");
+
+                let resp = ui.button(
+                    egui::RichText::new("Зак")
+                        .small()
+                        .color(if self.show_bookmarks { accent } else { text_color }),
+                );
+                if resp.clicked() {
+                    self.show_bookmarks = !self.show_bookmarks;
+                }
+                                if self.show_bookmarks {
+                    ui.painter().rect_filled(resp.rect, 0.0, active_bg);
+                }resp.on_hover_text("Переключить список закладок");
+
+                let resp = ui.button(
+                    egui::RichText::new("Зад")
+                        .small()
+                        .color(if self.show_tasks { accent } else { text_color }),
+                );
+                if resp.clicked() {
+                    self.show_tasks = !self.show_tasks;
+                }
+                                if self.show_tasks {
+                    ui.painter().rect_filled(resp.rect, 0.0, active_bg);
+                }resp.on_hover_text("Переключить панель задач");
+
+                let resp = ui.button(
+                    egui::RichText::new("Поиск")
+                        .small()
+                        .color(if self.show_search { accent } else { text_color }),
+                );
+                if resp.clicked() {
+                    self.show_search = !self.show_search;
+                }
+                                if self.show_search {
+                    ui.painter().rect_filled(resp.rect, 0.0, active_bg);
+                }resp.on_hover_text("Переключить панель поиска");
+                let resp = ui.button(
+                    egui::RichText::new("Тема")
+                        .small()
+                        .color(text_color),
+                );
+                if resp.clicked() {
+                    self.theme = if self.theme == Theme::default() {
+                        crate::theme::light_theme()
+                    } else {
+                        Theme::default()
+                    };
+                    self.persist_settings();
+                    self.push_status("Тема переключена".to_string());
+                }
+                resp.on_hover_text("Переключить тему (тёмная ↔ светлая)");
+                // Кнопка сохранения всех открытых файлов.
+                let resp = ui.button(
+                    egui::RichText::new("Сохр-все")
+                        .small()
+                        .color(text_color),
+                );
+                if resp.clicked() {
+                    self.save_all();
+                }
+                resp.on_hover_text("Сохранить все открытые файлы (Ctrl+Alt+S)");
+
+            });
+        });
+    }
+}
+
+impl RustStudioApp {
+    /// Обработка горячих клавиш.
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let input = ctx.input(|i| i.clone());
+
+        // Ctrl+S — сохранить.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::S) {
+            self.save_active();
+        }
+        // Ctrl+Alt+S — сохранить все открытые документы.
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::S) {
+            self.save_all();
+        }
+        // Ctrl+Shift+S — сохранить как (запрос пути).
+        if input.modifiers.ctrl
+            && input.modifiers.shift
+            && input.key_pressed(egui::Key::S)
+        {
+            self.push_status("Сохранить как…".to_string());
+        }
+        // F2 — режим переименования.
+        if input.key_pressed(egui::Key::F2) {
+            self.push_status("Режим переименования (F2)".to_string());
+        }
+        // Ctrl+Alt+E — извлечение переменной.
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::E) {
+            self.extract_variable();
+        }
+        // Ctrl+Alt+A — переключить автосохранение.
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::A) {
+            self.autosave = !self.autosave;
+            self.push_status(format!("Автосохранение: {}", self.autosave));
+        }
+        // Ctrl+R — переключить режим поиска по истории команд терминала.
+        if input.modifiers.ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::R) {
+            if self.show_terminal {
+                self.terminal_search = !self.terminal_search;
+                if self.terminal_search {
+                    self.terminal_search_query.clear();
+                    self.terminal_search_index = 0;
+                }
+            }
+        }
+        // Alt+↑/↓ — переместить текущую строку вверх/вниз.
+        if input.modifiers.alt && !input.modifiers.ctrl && !input.modifiers.shift {
+            if input.key_pressed(egui::Key::ArrowUp) {
+                if let Some(doc) = self.active_doc_mut() {
+                    if !doc.move_line_up() {
+                        self.push_status("Строка уже вверху".to_string());
+                    }
+                }
+            }
+            if input.key_pressed(egui::Key::ArrowDown) {
+                if let Some(doc) = self.active_doc_mut() {
+                    if !doc.move_line_down() {
+                        self.push_status("Строка уже внизу".to_string());
+                    }
+                }
+            }
+        }
+        // Ctrl+Shift+↑/↓ — скопировать текущую строку вверх/вниз.
+        if input.modifiers.ctrl && input.modifiers.shift {
+            if input.key_pressed(egui::Key::ArrowUp) {
+                if let Some(doc) = self.active_doc_mut() {
+                    if !doc.copy_line_up() {
+                        self.push_status("Строка уже вверху".to_string());
+                    }
+                }
+            }
+            if input.key_pressed(egui::Key::ArrowDown) {
+                if let Some(doc) = self.active_doc_mut() {
+                    if !doc.copy_line_down() {
+                        self.push_status("Строка уже внизу".to_string());
+                    }
+                }
+            }
+        }
+        // Ctrl+F — поиск.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::F) {
+            self.show_search = true;
+        }
+        // Ctrl+H — замена.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::H) {
+            self.show_search = true;
+        }
+        // Ctrl+G — перейти к строке.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::G) {
+            self.show_goto = true;
+        }
+        // Ctrl+Shift+O — быстрое открытие символа в активном файле.
+        if input.modifiers.ctrl
+            && input.modifiers.shift
+            && input.key_pressed(egui::Key::O)
+        {
+            self.show_symbol_picker = !self.show_symbol_picker;
+        }
+        // Ctrl+P — быстрое открытие файла.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::P) {
+            if self.show_quick_open {
+                self.show_quick_open = false;
+            } else {
+                self.show_quick_open = true;
+                self.quick_open_page = 0;
+                self.quick_open_index = 0;
+                self.quick_open_query.clear();
+            }
+        }
+        // Ctrl+Shift+P — палитра команд.
+        if input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::P) {
+            if self.show_palette {
+                self.show_palette = false;
+            } else {
+                self.show_palette = true;
+                self.palette_index = 0;
+                self.palette_query.clear();
+            }
+        }
+        // Ctrl+B — переключить закладку в строке курсора.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::B) {
+            self.toggle_bookmark_at_cursor();
+        }
+        // Alt+B / Alt+Shift+B — следующая / предыдущая закладка.
+        if input.modifiers.alt && !input.modifiers.ctrl && input.key_pressed(egui::Key::B) {
+            self.jump_bookmark(!input.modifiers.shift);
+        }
+        // Ctrl+W — закрыть активную вкладку.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::W) {
+            self.request_close(self.active);
+        }
+        // Ctrl+= / Ctrl+- — масштаб шрифта редактора.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::Equals) {
+            self.font_size = (self.font_size + 1.0).min(28.0);
+            self.persist_settings();
+        }
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::Minus) {
+            self.font_size = (self.font_size - 1.0).max(10.0);
+            self.persist_settings();
+        }
+        // Ctrl+Tab / Ctrl+Shift+Tab — переключить вкладку.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::Tab) {
+            let n = self.documents.len();
+            if n > 1 {
+                let delta = if input.modifiers.shift { -1 } else { 1 };
+                let next = ((self.active as i64 + delta).rem_euclid(n as i64)) as usize;
+                self.active = next;
+                self.editor_state = editor::editor_state_for(&self.documents[next]);
+            }
+        }
+        // Alt+← / Alt+→ — навигация по истории документов (назад/вперёд).
+        if input.modifiers.alt && input.key_pressed(egui::Key::ArrowLeft) {
+            self.navigate_history(-1);
+        }
+        if input.modifiers.alt && input.key_pressed(egui::Key::ArrowRight) {
+            self.navigate_history(1);
+        }
+        // F2 — переименовать символ (замена всех совпадений слова под курсором).
+        if input.key_pressed(egui::Key::F2) {
+            if self.documents.get(self.active).is_some() {
+                self.show_rename = !self.show_rename;
+                if self.show_rename {
+                    // Предзаполнить поле именем слова под курсором.
+                    self.rename_value = self
+                        .documents
+                        .get(self.active)
+                        .and_then(|d| {
+                            let pos = d.selections().first().map(|s| s.start()).unwrap_or(0);
+                            let char_idx = d.text()[..pos.min(d.text().len())]
+                                .chars()
+                                .count();
+                            crate::editor::word_bounds(d.text(), char_idx).map(|(s, e)| {
+                                d.text()
+                                    .chars()
+                                    .skip(s)
+                                    .take(e - s)
+                                    .collect::<String>()
+                            })
+                        })
+                        .unwrap_or_default();
+                }
+            }
+        }
+        // Ctrl+/ — переключить комментарий строк под курсорами.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::Slash) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::toggle_line_comments(doc);
+            }
+        }
+        // Ctrl+Shift+F — форматировать документ (отступы по глубине скобок).
+        if input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::F) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::format_document(doc);
+                doc.mark_dirty();
+                self.push_status("Документ отформатирован".to_string());
+            }
+        }
+        // Ctrl+] / Ctrl+[ — увеличить/уменьшить отступ строк под курсорами.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::CloseBracket) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::indent_lines(doc, -1);
+            }
+        }
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::OpenBracket) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::indent_lines(doc, 1);
+            }
+        }
+        // Ctrl+Alt+] / Ctrl+Alt+[ — свернуть / развернуть все блоки.
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::CloseBracket) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::fold_all(doc);
+            }
+        }
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::OpenBracket) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::unfold_all(doc);
+            }
+        }
+        // Ctrl+Alt+V — переключить ориентацию сплита
+        // (горизонтальная ↔ вертикальная).
+        if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::V) {
+            self.toggle_split_orientation();
+        }
+        // Ctrl+D — дублировать строки под курсорами.
+        if input.modifiers.ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::D) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::duplicate_lines(doc);
+            }
+        }
+        // Ctrl+Shift+D — добавить следующее совпадение слова в выделение.
+        if input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::D) {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::add_next_occurrence(doc);
+            }
+        }
+        // Ctrl+Shift+K — удалить строки под курсорами.
+        if input.modifiers.ctrl
+            && input.modifiers.shift
+            && input.key_pressed(egui::Key::K)
+        {
+            if let Some(doc) = self.active_doc_mut() {
+                editor::delete_lines(doc);
+            }
+        }
+        // Ctrl+Z — отменить; Ctrl+Y / Ctrl+Shift+Z — повторить.
+        if input.modifiers.ctrl
+            && !input.modifiers.shift
+            && input.key_pressed(egui::Key::Z)
+        {
+            if self.active_doc_mut().map(|d| d.undo()).unwrap_or(false) {
+                self.push_status("Отмена выполнена".to_string());
+            } else {
+                self.push_status("Нечего отменять".to_string());
+            }
+        }
+        if (input.modifiers.ctrl && input.key_pressed(egui::Key::Y))
+            || (input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::Z))
+        {
+            if self.active_doc_mut().map(|d| d.redo()).unwrap_or(false) {
+                self.push_status("Повтор выполнен".to_string());
+            } else {
+                self.push_status("Нечего повторять".to_string());
+            }
+        }
+        // Ctrl+Space — автодополнение.
+        if input.modifiers.ctrl && input.key_pressed(egui::Key::Space) {
+            self.run_completion();
+        }
+        // F5 — запуск отладки.
+        if input.key_pressed(egui::Key::F5) {
+            self.debugger.start();
+            self.push_status("Запуск отладки".to_string());
+        }
+        // Shift+F5 — останов.
+        if input.modifiers.shift && input.key_pressed(egui::Key::F5) {
+            self.debugger.stop();
+            self.push_status("Остановка отладки".to_string());
+        }
+        // F10 — шаг.
+        if input.key_pressed(egui::Key::F10) {
+            self.debugger.step_over();
+        }
+        // F9 — продолжить выполнение.
+        if input.key_pressed(egui::Key::F9) {
+            self.debugger.continue_run();
+        }
+        // F11 / Shift+F11 — шаг внутрь / из.
+        if input.key_pressed(egui::Key::F11) {
+            if input.modifiers.shift {
+                self.debugger.step_out();
+            } else {
+                self.debugger.step_into();
+            }
+        }
+        // Ctrl+Shift+[ / ] — свернуть/развернуть блок в строке курсора.
+        if input.modifiers.ctrl
+            && input.modifiers.shift
+            && input.key_pressed(egui::Key::OpenBracket)
+        {
+            if let Some(doc) = self.active_doc_mut() {
+                let pos = doc.selections().first().map(|s| s.start()).unwrap_or(0);
+                editor::toggle_fold_at(doc, pos);
+            }
+        }
+        if input.modifiers.ctrl
+            && input.modifiers.shift
+            && input.key_pressed(egui::Key::CloseBracket)
+        {
+            if let Some(doc) = self.active_doc_mut() {
+                let pos = doc.selections().first().map(|s| s.start()).unwrap_or(0);
+                editor::toggle_fold_at(doc, pos);
+            }
+        }
+        // F3 / Shift+F3 — следующее/предыдущее совпадение.
+        if input.key_pressed(egui::Key::F3) {
+            self.next_match(false);
+        }
+        if input.modifiers.shift && input.key_pressed(egui::Key::F3) {
+            self.next_match(true);
+        }
+        // Esc — скрыть панели и автодополнение.
+        if input.key_pressed(egui::Key::Escape) {
+            self.show_search = false;
+            self.completion_open = false;
+        }
+    }
+
+    /// Найти следующее/предыдущее совпадение.
+    fn next_match(&mut self, backwards: bool) {
+        let query = self.search_panel.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        if let Some(doc) = self.active_doc_mut() {
+            let cur = doc.selections().first().map(|s| s.start()).unwrap_or(0);
+            let pos = if backwards {
+                editor::prev_match(doc, &query, cur)
+            } else {
+                editor::next_match(doc, &query, cur)
+            };
+            if let Some(p) = pos {
+                doc.set_cursor(p);
+            }
+        }
+    }
+
+    /// Выполнить поиск (по файлу или по проекту) и сохранить результаты.
+    fn run_search(&mut self) {
+        let query = self.search_panel.query.clone();
+        if query.is_empty() {
+            self.search_results.clear();
+            return;
+        }
+        if self.search_project_mode {
+            let matches = crate::panels::search_project(&self.search_panel, &self.root);
+            self.search_results = matches;
+        } else {
+            let matches = self
+                .active_doc()
+                .map(|d| {
+                    self.search_panel
+                        .run(d.text())
+                        .into_iter()
+                        .map(|m| crate::panels::SearchMatch {
+                            path: d.path().map(|p| p.to_path_buf()).unwrap_or_default(),
+                            ..m
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            self.search_results = matches;
+        }
+        let count = self.search_results.len();
+        self.push_status(format!("Найдено: {count}"));
+    }
+
+    /// Открыть файл совпадения и перейти к нему со selection.
+    fn jump_to_search_match(&mut self, m: &crate::panels::SearchMatch) {
+        if let Err(e) = self.open_file(&m.path) {
+            self.push_status(format!("Ошибка открытия: {e}"));
+            return;
+        }
+        self.jump_to_row(m.row);
+        if let Some(doc) = self.active_doc_mut() {
+            let line_start = doc.rowcol_to_index(m.row, 0);
+            let start = line_start + m.start;
+            let end = (line_start + m.end).min(doc.text().len());
+            doc.set_selections(vec![crate::document::Selection::new(start, end)]);
+        }
+        self.editor_state.scroll_col = 0;
+    }
+
+    /// Заменить в активном документе.
+    fn run_replace(&mut self) {
+        let query = self.search_panel.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        // Вычисляем новый текст до мутационного заимствования документа.
+        let new_text = match self.active_doc() {
+            Some(doc) => self.search_panel.replace_in_text(doc.text()),
+            None => return,
+        };
+        if let Some(doc) = self.active_doc_mut() {
+            doc.push_undo();
+            *doc.text_mut() = new_text;
+            doc.ensure_highlight();
+            self.push_status("Замена выполнена".to_string());
+        }
+    }
+
+    /// Заменить по всему проекту.
+    fn replace_all_project(&mut self) {
+        let query = self.search_panel.query.clone();
+        if query.is_empty() {
+            return;
+        }
+        let files = crate::panels::walk_files(&self.root);
+        match self.search_panel.replace_all_in_project(&self.root, &files) {
+            Ok(changes) => {
+                let n = self.search_panel.apply_replacements(&changes).unwrap_or(0);
+                self.push_status(format!("Заменено в {n} файлах"));
+            }
+            Err(e) => self.push_status(format!("Ошибка замены: {e}")),
+        }
+    }
+
+    /// Отрисовать дерево файлов.
+    fn render_file_tree(&mut self, ui: &mut egui::Ui) {
+        // Пути файлов с несохранёнными изменениями (для индикаторов ●).
+        let dirty: Vec<std::path::PathBuf> = self
+            .documents
+            .iter()
+            .filter(|d| d.is_dirty())
+            .filter_map(|d| d.path().map(|p| p.to_path_buf()))
+            .collect();
+        let filter = self.explorer_filter.clone();
+        // Плоский список видимых узлов — для навигации стрелками.
+        let visible = self.file_tree.visible_nodes(&filter);
+
+        // Навигация стрелками: Up/Down — перемещение фокуса, Enter —
+        // открыть/развернуть, Left — свопп, Right — развернуть.
+        let focus_idx = self
+            .explorer_focus
+            .as_ref()
+            .and_then(|p| visible.iter().position(|(np, _)| np == p));
+        let mut new_focus: Option<Vec<String>> = None;
+        let mut nav_action: Option<(usize, ExplorerNavAction)> = None;
+        if let Some(idx) = focus_idx {
+            let moved = if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                Some(idx + 1)
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                Some(idx.saturating_sub(1))
+            } else {
+                None
+            };
+            if let Some(idx2) = moved.filter(|i| *i < visible.len()) {
+                new_focus = Some(visible[idx2].0.clone());
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                nav_action = Some((idx, ExplorerNavAction::Activate));
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                nav_action = Some((idx, ExplorerNavAction::Collapse));
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                nav_action = Some((idx, ExplorerNavAction::Expand));
+            }
+        } else if !visible.is_empty() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            // Если фокуса ещё нет — фокусируем первый узел.
+            new_focus = Some(visible[0].0.clone());
+        }
+        if let Some(path) = new_focus {
+            self.explorer_focus = Some(path);
+        }
+        if let Some((idx, action)) = nav_action {
+            let (path, node) = visible[idx].clone();
+            match action {
+                ExplorerNavAction::Activate => {
+                    self.explorer_focus = Some(path.clone());
+                    match node {
+                        crate::filetree::FileNode::Directory { .. } => {
+                            self.file_tree.toggle_by_path(&path);
+                        }
+                        crate::filetree::FileNode::File { path: fp, .. } => {
+                            self.selected_path = Some(fp.clone());
+                            if let Err(e) = self.open_file(&fp) {
+                                self.push_status(format!("Ошибка: {e}"));
+                            }
+                        }
+                    }
+                }
+                ExplorerNavAction::Collapse => {
+                    if let crate::filetree::FileNode::Directory { .. } = node {
+                        self.file_tree.set_expanded_by_path(&path, false);
+                    }
+                }
+                ExplorerNavAction::Expand => {
+                    if let crate::filetree::FileNode::Directory { .. } = node {
+                        self.file_tree.set_expanded_by_path(&path, true);
+                    }
+                }
+            }
+        }
+
+        // Снимок корневых узлов — позволяет вызывать &mut self внутри рендеринга.
+        for node in self.file_tree.snapshot() {
+            if !crate::filetree::node_matches(&node, &filter) {
+                continue;
+            }
+            self.render_node(ui, &node, Vec::new(), &dirty, &filter);
+        }
+    }
+
+    /// Отрисовать один узел дерева файлов.
+    fn render_node(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &crate::filetree::FileNode,
+        path: Vec<String>,
+        dirty: &[std::path::PathBuf],
+        filter: &str,
+    ) {
+        let mut child_path = path.clone();
+        child_path.push(node.name().to_string());
+        let focused = self.explorer_focus.as_ref() == Some(&child_path);
+        match node {
+            crate::filetree::FileNode::Directory {
+                name,
+                children,
+                expanded,
+                ..
+            } => {
+                let (mk, _) = self.git_marker(node.path());
+                let label = if focused {
+                    format!("▸ {name}/ {mk}")
+                } else {
+                    format!("{name}/ {mk}")
+                };
+                let resp = ui.label(label);
+                if resp.clicked() {
+                    self.selected_path = Some(node.path().to_path_buf());
+                    self.file_tree.toggle_by_path(&child_path);
+                }
+                let mut dir_action: Option<ExplorerMenuAction> = None;
+                let dir_path = node.path().to_path_buf();
+                resp.context_menu(|ui| {
+                    if ui.button("Открыть").clicked() {
+                        dir_action = Some(ExplorerMenuAction::Open);
+                    }
+                    if ui.button("Открыть в терминале").clicked() {
+                        dir_action = Some(ExplorerMenuAction::OpenInTerminal);
+                    }
+                    if ui.button("Скопировать путь").clicked() {
+                        dir_action = Some(ExplorerMenuAction::CopyPath);
+                    }
+                    if ui.button("Переименовать").clicked() {
+                        dir_action = Some(ExplorerMenuAction::Rename);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        dir_action = Some(ExplorerMenuAction::Delete);
+                    }
+                    if ui.button("Свойства").clicked() {
+                        dir_action = Some(ExplorerMenuAction::Properties);
+                    }
+                });
+                if let Some(action) = dir_action {
+                    self.apply_explorer_menu(action, dir_path, false);
+                }
+                // При фильтре развернём и отрендерим совпадающих потомков,
+                // даже если каталог свернут.
+                if *expanded || !filter.trim().is_empty() {
+                    for child in children.values() {
+                        if crate::filetree::node_matches(child, filter) {
+                            self.render_node(ui, child, child_path.clone(), dirty, filter);
+                        }
+                    }
+                }
+            }
+            crate::filetree::FileNode::File { name, path, .. } => {
+                let is_dirty = dirty.iter().any(|p| p == path);
+                let icon = file_icon(path);
+                let (mk, _) = self.git_marker(path);
+                let label = if focused {
+                    if is_dirty {
+                        format!("▸ ● {icon} {name} {mk}")
+                    } else {
+                        format!("▸ {icon} {name} {mk}")
+                    }
+                } else if is_dirty {
+                    format!("● {icon} {name} {mk}")
+                } else {
+                    format!("{icon} {name} {mk}")
+                };
+                let resp = ui.label(label);
+                if resp.clicked() {
+                    self.selected_path = Some(path.clone());
+                    if let Err(e) = self.open_file(path) {
+                        self.push_status(format!("Ошибка: {e}"));
+                    }
+                }
+                // Контекстное меню файла.
+                let mut menu_action: Option<ExplorerMenuAction> = None;
+                resp.context_menu(|ui| {
+                    if ui.button("Открыть").clicked() {
+                        menu_action = Some(ExplorerMenuAction::Open);
+                    }
+                    if ui.button("Открыть в терминале").clicked() {
+                        menu_action = Some(ExplorerMenuAction::OpenInTerminal);
+                    }
+                    if ui.button("Скопировать путь").clicked() {
+                        menu_action = Some(ExplorerMenuAction::CopyPath);
+                    }
+                    if ui.button("Переименовать").clicked() {
+                        menu_action = Some(ExplorerMenuAction::Rename);
+                    }
+                    if ui.button("Удалить").clicked() {
+                        menu_action = Some(ExplorerMenuAction::Delete);
+                    }
+                    if ui.button("Свойства").clicked() {
+                        menu_action = Some(ExplorerMenuAction::Properties);
+                    }
+                });
+                if let Some(action) = menu_action {
+                    self.apply_explorer_menu(action, path.clone(), true);
+                }
+            }
+        }
+    }
+
+    /// Применить действие контекстного меню обозревателя.
+    fn apply_explorer_menu(&mut self, action: ExplorerMenuAction, path: std::path::PathBuf, is_file: bool) {
+        match action {
+            ExplorerMenuAction::Open => {
+                if is_file {
+                    self.selected_path = Some(path.clone());
+                    if let Err(e) = self.open_file(&path) {
+                        self.push_status(format!("Ошибка: {e}"));
+                    }
+                } else {
+                    self.selected_path = Some(path.clone());
+                    self.file_tree.toggle_by_path(&self.path_components(&path));
+                }
+            }
+            ExplorerMenuAction::CopyPath => {
+                self.push_status(format!("Путь: {}", path.display()));
+            }
+            ExplorerMenuAction::Rename => {
+                self.selected_path = Some(path);
+                self.start_rename();
+            }
+            ExplorerMenuAction::Delete => {
+                self.selected_path = Some(path);
+                self.delete_selected();
+            }
+            ExplorerMenuAction::Properties => {
+                self.show_file_properties(path);
+            }
+            ExplorerMenuAction::OpenInTerminal => {
+                // Переход в каталог терминала: для файла — каталог файла,
+                // для каталога — он сам.
+                let target = if is_file {
+                    path.parent().map(|p| p.to_path_buf()).unwrap_or(path.clone())
+                } else {
+                    path.clone()
+                };
+                self.terminal.cwd = target.clone();
+                self.show_terminal = true;
+                self.terminal.clear();
+                self.push_status(format!(
+                    "Терминал: {}",
+                    target.display()
+                ));
+            }
+        }
+    }
+
+    /// Компоненты пути относительно корня (для toggle_by_path).
+    fn path_components(&self, path: &std::path::Path) -> Vec<String> {
+        path.strip_prefix(&self.root)
+            .ok()
+            .map(|p| {
+                p.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Открыть окно свойств файла/каталога.
+    fn show_file_properties(&mut self, path: PathBuf) {
+        self.properties_path = Some(path);
+    }
+
+    /// Маркер Git-статуса для пути (цвет + символ).
+    fn git_marker(&self, path: &std::path::Path) -> (String, egui::Color32) {
+        if !self.show_git_status {
+            return ("".to_string(), self.theme.text);
+        }
+        match self.git_status.get(path) {
+            Some(s) if s.contains('M') => ("M".to_string(), self.theme.warning),
+            Some(s) if s.contains('U') || s.contains('?') => ("+".to_string(), self.theme.accent),
+            Some(s) if s.contains('A') => ("A".to_string(), self.theme.accent),
+            Some(s) if s.contains('D') => ("D".to_string(), self.theme.error),
+            Some(_) => ("!".to_string(), self.theme.hint),
+            None => ("".to_string(), self.theme.text),
+        }
+    }
+
+    /// Собрание строк свойств для отображения.
+    fn collect_properties(&self, path: &PathBuf) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        out.push(("Путь".to_string(), path.display().to_string()));
+        match std::fs::metadata(path) {
+            Ok(md) => {
+                out.push((
+                    "Тип".to_string(),
+                    if path.is_dir() {
+                        "Каталог".to_string()
+                    } else {
+                        "Файл".to_string()
+                    },
+                ));
+                out.push((
+                    "Размер".to_string(),
+                    format!("{} байт", md.len()),
+                ));
+                if let Ok(t) = md.modified() {
+                    out.push((
+                        "Изменён".to_string(),
+                        format!("{t:?}"),
+                    ));
+                }
+                if path.is_dir() {
+                    // Подсчёт содержимого (только первый уровень).
+                    if let Ok(entries) = std::fs::read_dir(path) {
+                        let mut files = 0usize;
+                        let mut dirs = 0usize;
+                        for e in entries.flatten() {
+                            if e.path().is_dir() {
+                                dirs += 1;
+                            } else {
+                                files += 1;
+                            }
+                        }
+                        out.push((
+                            "Содержимое".to_string(),
+                            format!("{files} файлов, {dirs} каталогов"),
+                        ));
+                    }
+                } else {
+                    // Подсчёт строк (если текстовый).
+                    if let Ok(text) = std::fs::read_to_string(path) {
+                        let lines = text.lines().count();
+                        out.push((
+                            "Строки".to_string(),
+                            format!("{}", lines),
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                out.push(("Ошибка".to_string(), e.to_string()));
+            }
+        }
+        out
+    }
+
+    /// Пересобрать дерево файлов (после операций с файлами).
+    fn refresh_tree(&mut self) {
+        self.file_tree = FileTree::build_with_hidden(&self.root, self.show_hidden);
+        self.refresh_git_status();
+    }
+
+    /// Обновить Git-статус файлов (через `git status --porcelain`).
+    fn refresh_git_status(&mut self) {
+        let mut map = std::collections::HashMap::new();
+        // Проверяем, что корень — каталог Git.
+        if !self.root.join(".git").exists() {
+            self.git_status = map;
+            return;
+        }
+        let output = std::process::Command::new("git")
+            .arg("status")
+            .arg("--porcelain")
+            .current_dir(&self.root)
+            .output();
+        if let Ok(out) = output {
+            if out.status.success() {
+                if let Ok(text) = std::str::from_utf8(&out.stdout) {
+                    for line in text.lines() {
+                        if line.len() < 4 {
+                            continue;
+                        }
+                        let status = line[0..2].trim().to_string();
+                        let path = line[3..].trim();
+                        // Относительный путь к корню.
+                        let rel = std::path::Path::new(path)
+                            .strip_prefix(".")
+                            .unwrap_or(std::path::Path::new(path));
+                        map.insert(self.root.join(rel), status);
+                    }
+                }
+            }
+        }
+        self.git_status = map;
+    }
+
+    /// Начать создание файла (окно ввода пути).
+    fn start_new_file(&mut self) {
+        let base = self
+            .selected_path
+            .as_ref()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .unwrap_or_else(|| self.root.clone());
+        self.explorer_prompt = Some(ExplorerPrompt {
+            title: "Новый файл".to_string(),
+            initial: String::new(),
+            base,
+            action: ExplorerAction::NewFile,
+        });
+    }
+
+    /// Начать создание каталога (окно ввода пути).
+    fn start_new_dir(&mut self) {
+        let base = self
+            .selected_path
+            .as_ref()
+            .filter(|p| p.is_dir())
+            .cloned()
+            .unwrap_or_else(|| self.root.clone());
+        self.explorer_prompt = Some(ExplorerPrompt {
+            title: "Новый каталог".to_string(),
+            initial: String::new(),
+            base,
+            action: ExplorerAction::NewDir,
+        });
+    }
+
+    /// Начать переименование выбранного элемента.
+    fn start_rename(&mut self) {
+        let Some(path) = self.selected_path.clone() else {
+            self.push_status("Сначала выберите элемент".to_string());
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.explorer_prompt = Some(ExplorerPrompt {
+            title: "Переименовать".to_string(),
+            initial: name,
+            base: path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.root.clone()),
+            action: ExplorerAction::Rename,
+        });
+    }
+
+    /// Выполнить запрос создания/переименования.
+    fn apply_explorer_prompt(&mut self, value: &str, prompt: ExplorerPrompt) {
+        let value = value.trim();
+        if value.is_empty() {
+            self.push_status("Имя не указано".to_string());
+            return;
+        }
+        match prompt.action {
+            ExplorerAction::NewFile => {
+                let path = prompt.base.join(value);
+                if path.exists() {
+                    self.push_status(format!("Файл уже существует: {}", path.display()));
+                    return;
+                }
+                match std::fs::write(&path, "") {
+                    Ok(()) => {
+                        self.refresh_tree();
+                        self.push_status(format!("Создан файл: {}", path.display()));
+                        if let Err(e) = self.open_file(&path) {
+                            self.push_status(format!("Ошибка открытия: {e}"));
+                        }
+                    }
+                    Err(e) => self.push_status(format!("Ошибка создания: {e}")),
+                }
+            }
+            ExplorerAction::NewDir => {
+                let path = prompt.base.join(value);
+                if path.exists() {
+                    self.push_status(format!("Каталог уже существует: {}", path.display()));
+                    return;
+                }
+                match std::fs::create_dir_all(&path) {
+                    Ok(()) => {
+                        self.refresh_tree();
+                        self.push_status(format!("Создан каталог: {}", path.display()));
+                    }
+                    Err(e) => self.push_status(format!("Ошибка создания: {e}")),
+                }
+            }
+            ExplorerAction::Rename => {
+                let Some(old_path) = self.selected_path.clone() else {
+                    self.push_status("Не выбран элемент для переименования".to_string());
+                    return;
+                };
+                let new_path = prompt.base.join(value);
+                if new_path == old_path {
+                    self.push_status("Новое имя совпадает со старым".to_string());
+                    return;
+                }
+                if new_path.exists() {
+                    self.push_status(format!("Нельзя переименовать: {new_path:?} занято"));
+                    return;
+                }
+                match std::fs::rename(&old_path, &new_path) {
+                    Ok(()) => {
+                        // Обновляем пути в открытых документах.
+                        for doc in self.documents.iter_mut() {
+                            if doc.path() == Some(old_path.as_path()) {
+                                doc.set_path(new_path.clone());
+                            }
+                        }
+                        self.refresh_tree();
+                        self.push_status(format!("Переименовано: {}", new_path.display()));
+                    }
+                    Err(e) => self.push_status(format!("Ошибка переименования: {e}")),
+                }
+            }
+        }
+    }
+
+    /// Удалить выбранный элемент (файл или каталог).
+    fn delete_selected(&mut self) {
+        let Some(path) = self.selected_path.clone() else {
+            self.push_status("Сначала выберите элемент".to_string());
+            return;
+        };
+        if path == self.root {
+            self.push_status("Нельзя удалить корень проекта".to_string());
+            return;
+        }
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => {
+                // Закрываем вкладки удалённого файла.
+                let mut i = 0;
+                while i < self.documents.len() {
+                    if self.documents[i].path() == Some(path.as_path()) {
+                        self.documents.remove(i);
+                        if self.active >= self.documents.len() {
+                            self.active = self.documents.len().saturating_sub(1);
+                        } else if self.active > i {
+                            self.active -= 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !self.documents.is_empty() {
+                    self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+                }
+                self.refresh_tree();
+                self.push_status(format!("Удалён: {}", path.display()));
+            }
+            Err(e) => self.push_status(format!("Ошибка удаления: {e}")),
+        }
+    }
+
+    /// Отрисовать миникарту.
+    fn render_minimap(&mut self, ui: &mut egui::Ui, mm: &crate::editor::MinimapData) {
+        // Интерактивная область: клик/перетаскивание прокручивает документ.
+        let resp = ui.allocate_rect(
+            egui::Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(ui.available_width(), ui.available_height()),
+            ),
+            egui::Sense::click_and_drag(),
+        );
+        let rect = resp.rect;
+        let line_h = rect.height() / mm.lines.max(1) as f32;
+        for (i, color) in mm.colors.iter().enumerate() {
+            let y0 = rect.min.y + i as f32 * line_h;
+            let r = egui::Rect::from_min_max(egui::pos2(rect.min.x, y0), egui::pos2(rect.max.x, y0 + line_h));
+            ui.painter().rect_filled(r, 0.0, *color);
+        }
+        // Полоса видимого диапазона.
+        if self.minimap_viewport_highlight && mm.lines > 0 {
+            let vis = editor::visible_rows(&self.editor_state);
+            let y0 = rect.min.y + vis.start as f32 * line_h;
+            let y1 = rect.min.y + vis.end as f32 * line_h;
+            let r = egui::Rect::from_min_max(egui::pos2(rect.min.x, y0), egui::pos2(rect.max.x, y1));
+            ui.painter().rect_filled(r, 0.0, self.theme.accent);
+        }
+        // Подсветка строки курсора.
+        if self.cursor_line_highlight
+            && mm.lines > 0
+            && mm.current_row < mm.lines
+        {
+            let y0 = rect.min.y + mm.current_row as f32 * line_h;
+            let r = egui::Rect::from_min_max(
+                egui::pos2(rect.min.x, y0),
+                egui::pos2(rect.max.x, y0 + line_h),
+            );
+            ui.painter()
+                .rect_filled(r, 0.0, self.theme.cursor_row.gamma_multiply(0.6));
+        }
+        // Подсветка диапазона выделения.
+        if self.minimap_selection_highlight {
+            if let Some((sr, er)) = mm.selection_range {
+            if mm.lines > 0 && sr < mm.lines {
+                let er = er.min(mm.lines);
+                let y0 = rect.min.y + sr as f32 * line_h;
+                let y1 = rect.min.y + er as f32 * line_h;
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x, y0),
+                    egui::pos2(rect.max.x, y1),
+                );
+                ui.painter()
+                    .rect_filled(r, 0.0, self.theme.selection.gamma_multiply(0.7));
+            }
+            }
+        }
+        // Клик — курсор к строке; перетаскивание — выделение диапазона строк
+        // (VS Code-style). Сначала вычисляем строку под указателем.
+        let row_at = |y: f32| -> usize {
+            let frac = ((y - rect.min.y) / rect.height()).clamp(0.0, 1.0);
+            (frac * mm.lines as f32) as usize
+        };
+        // Начало перетаскивания — запомнить строку-якорь.
+        if resp.drag_started() {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                self.minimap_anchor = Some(row_at(mouse.y).min(mm.lines.saturating_sub(1)));
+            }
+        }
+        // Перетаскивание — выделить диапазон строк от якоря до текущей.
+        if resp.dragged() {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                let end_row = row_at(mouse.y).min(mm.lines.saturating_sub(1));
+                if let (Some(start_row), Some(d)) = (self.minimap_anchor, self.active_doc_mut()) {
+                    let (s, e) = (start_row.min(end_row), start_row.max(end_row));
+                    let s_idx = d.rowcol_to_index(s, 0);
+                    let e_idx = d.rowcol_to_index(e, 0);
+                    d.set_selections(vec![crate::document::Selection::new(
+                        s_idx,
+                        e_idx,
+                    )]);
+                }
+            }
+        }
+        // Окончание перетаскивания — сбросить якорь.
+        if resp.drag_stopped() {
+            self.minimap_anchor = None;
+        }
+        // Клик (без перетаскивания) — курсор к началу строки.
+        if resp.clicked() {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                let row = row_at(mouse.y).min(mm.lines.saturating_sub(1));
+                if let Some(d) = self.active_doc_mut() {
+                    editor::set_single_cursor(d, d.rowcol_to_index(row, 0));
+                }
+                self.editor_state.scroll_row = row;
+            }
+        }
+    }
+
+    /// Отрисовать редактор (вкладка или панель сплита).
+    fn render_editor(&mut self, ui: &mut egui::Ui) {
+        // Статус активного редактора выносим во временную переменную,
+        // чтобы избежать конфликта заимствования с &mut self.
+        let mut st = std::mem::take(&mut self.editor_state);
+        self.render_editor_pane(ui, self.active, &mut st);
+        self.editor_state = st;
+    }
+
+    /// Отрисовать одну панель редактора для документа `doc_idx` и состояния
+    /// `state`. Используется как для основной вкладки, так и для сплита.
+    fn render_editor_pane(&mut self, ui: &mut egui::Ui, doc_idx: usize, state: &mut EditorState) {
+        // Клонируем данные, которые не меняются, до мутационного заимствования self.
+        let theme = self.theme.clone();
+        let viewport_rows = state.viewport_rows;
+        let font_size = self.font_size;
+        let word_wrap = self.word_wrap;
+        let doc_read_only = self
+            .documents
+            .get(doc_idx)
+            .map(|d| d.is_read_only())
+            .unwrap_or(false);
+        // Строки свопов (row, collapsed) для индикатора в гуттере.
+        let fold_rows: Vec<(usize, bool)> = self
+            .documents
+            .get(doc_idx)
+            .map(|d| {
+                editor::fold_offsets(d)
+                    .into_iter()
+                    .map(|f| (d.char_index_to_rowcol_pub(f.start).0, f.collapsed))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Диапазон видимых строк для номеров в гуттере.
+        let line_range = self
+            .documents
+            .get(doc_idx)
+            .map(|d| {
+                let vis = editor::visible_rows(state);
+                (vis.start, vis.end.min(d.line_count()))
+            })
+            .unwrap_or((0, 0));
+        // Строка курсора (для подсветки текущей строки и гуттера).
+        let cursor_row = self
+            .documents
+            .get(doc_idx)
+            .and_then(|d| {
+                d.selections().first().map(|s| {
+                    let row = d.char_index_to_rowcol_pub(s.start()).0;
+                    row
+                })
+            });
+        // Подсветка совпадений поиска (byte-range'и в тексте документа).
+        let match_ranges: Vec<(std::ops::Range<usize>, egui::Color32)> = if self.show_search {
+            self.documents
+                .get(doc_idx)
+                .map(|d| {
+                    self.search_panel
+                        .run(d.text())
+                        .into_iter()
+                        .map(|m| {
+                            let line_start = d.rowcol_to_index(m.row, 0);
+                            (line_start + m.start .. line_start + m.end, theme.selection)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // Подсветка вхождений слова под курсором.
+        let word_ranges: Vec<(std::ops::Range<usize>, egui::Color32)> = self
+            .documents
+            .get(doc_idx)
+            .map(|d| {
+                let pos = d.selections().first().map(|s| s.start()).unwrap_or(0);
+                let char_idx = d.text()[..pos.min(d.text().len())].chars().count();
+                editor::word_occurrences(d.text(), char_idx)
+                    .into_iter()
+                    .map(|r| (r, theme.word_highlight))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Подсветка слова под указателем (hover — с задержкой одного
+        // кадра: символ под указателем запоминается после рендера
+        // TextEdit, галлей которого нет в этом кадре).
+        let hover_ranges: Vec<(std::ops::Range<usize>, egui::Color32)> =
+            if self.word_highlight_enabled {
+                state
+                    .hover_char
+                    .and_then(|pos| self.documents.get(doc_idx).map(|d| (d, pos)))
+                    .map(|(d, pos)| {
+                        let char_idx = pos.min(d.text().chars().count());
+                        editor::word_occurrences(d.text(), char_idx)
+                            .into_iter()
+                            .map(|r| (r, theme.word_highlight.linear_multiply(0.6)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+        // Подсветка пары скобок под курсором.
+        let bracket_range: Option<(std::ops::Range<usize>, egui::Color32)> =
+            if self.bracket_highlight {
+                self.documents
+                    .get(doc_idx)
+                    .and_then(|d| {
+                        let pos = d.selections().first().map(|s| s.start()).unwrap_or(0);
+                        let char_idx =
+                            d.text()[..pos.min(d.text().len())].chars().count();
+                        editor::matching_bracket(d.text(), char_idx).map(|r| (r, theme.accent))
+                    })
+            } else {
+                None
+            };
+        let mut gutter_click_row: Option<usize> = None;
+        // Клик по гуттеру без своппа — переход к строке (scroll применяется
+        // после освобождения заимствования doc).
+        let mut gutter_jump_row: Option<usize> = None;
+
+        let Some(doc) = self.documents.get_mut(doc_idx) else {
+            ui.label("Нет открытых документов");
+            return;
+        };
+
+        let mut text = doc.text().to_string();
+        // Character-offset'ы начала каждой строки документа (для номеров строк).
+        let line_starts: Vec<usize> = {
+            let mut starts = vec![0usize];
+            for (k, ch) in text.chars().enumerate() {
+                if ch == '\n' {
+                    starts.push(k + 1);
+                }
+            }
+            starts
+        };
+        let highlighted = if self.syntax_highlight {
+            doc.highlighted().to_vec()
+        } else {
+            Vec::new()
+        };
+
+        // Подсветка пробелов в конце строки (trailing whitespace).
+        let trailing_ws_ranges = if self.trailing_ws_highlight {
+            editor::trailing_whitespace_ranges(&text)
+        } else {
+            Vec::new()
+        };
+
+        // Layouter — подсветка синтаксиса через LayoutJob.
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| -> Arc<egui::text::Galley> {
+            let text = buf.as_str();
+            let mut job = egui::text::LayoutJob::default();
+            job.text = text.to_string();
+            job.wrap.max_width = if word_wrap {
+                wrap_width
+            } else {
+                f32::INFINITY
+            };
+            job.break_on_newline = true;
+            // Базовый раздел — весь текст default-цвета.
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: 0.0,
+                byte_range: 0..text.len(),
+                format: egui::text::TextFormat::simple(
+                    egui::FontId {
+                        size: font_size,
+                        family: egui::text::FontFamily::Monospace,
+                    },
+                    theme.text,
+                ),
+            });
+            // Подсветка токенов — overlay-разделы.
+            for (range, color) in &highlighted {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: range.clone(),
+                    format: egui::text::TextFormat::simple(
+                        egui::FontId {
+                            size: font_size,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        *color,
+                    ),
+                });
+            }
+            // Подсветка совпадений поиска.
+            for (range, color) in &match_ranges {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: range.clone(),
+                    format: egui::text::TextFormat::simple(
+                        egui::FontId {
+                            size: font_size,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        *color,
+                    ),
+                });
+            }
+            // Подсветка вхождений слова под курсором.
+            for (range, color) in &word_ranges {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: range.clone(),
+                    format: egui::text::TextFormat::simple(
+                        egui::FontId {
+                            size: font_size,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        *color,
+                    ),
+                });
+            }
+            // Подсветка вхождений слова под указателем (hover).
+            for (range, color) in &hover_ranges {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: range.clone(),
+                    format: egui::text::TextFormat::simple(
+                        egui::FontId {
+                            size: font_size,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        *color,
+                    ),
+                });
+            }
+            // Подсветка пары скобок под курсором.
+            if let Some((range, color)) = &bracket_range {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: range.clone(),
+                    format: egui::text::TextFormat::simple(
+                        egui::FontId {
+                            size: font_size,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        *color,
+                    ),
+                });
+            }
+            // Подсветка пробелов в конце строки (trailing whitespace).
+            for range in trailing_ws_ranges.iter() {
+                job.sections.push(egui::text::LayoutSection {
+                    leading_space: 0.0,
+                    byte_range: range.clone(),
+                    format: egui::text::TextFormat::simple(
+                        egui::FontId {
+                            size: font_size,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        theme.hint,
+                    ),
+                });
+            }
+            ui.fonts(|f| f.layout_job(job))
+        };
+
+        // Левый гуттер (44px): номера строк + индикаторы свопов.
+        let gutter = ui.allocate_rect(
+            egui::Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(44.0, ui.available_height()),
+            ),
+            egui::Sense::click(),
+        );
+        if gutter.clicked() {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                let top = gutter.rect.top() + 4.0; // отступ TextEdit
+                let row = ((mouse.y - top) / ROW_HEIGHT).max(0.0) as usize;
+                gutter_click_row = Some(row);
+            }
+        }
+
+        // Текстовое поле занимает оставшуюся область (курсор сдвинулся за гуттер).
+        // Управление undo/redo — на уровне Document, поэтому внутренний
+        // undo'ер egui очищаем каждый кадр (widget id фиксирован).
+        let te_id = egui::Id::new("editor_text_edit");
+        if let Some(mut st) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), te_id) {
+            st.clear_undoer();
+            st.store(ui.ctx(), te_id);
+        }
+        // Подсветка текущей строки: фон TextEdit делаем прозрачным и
+        // рисуем подсветку строки курсора по всей ширине текстовой области
+        // до отрисовки текста (чтобы подсветка была под текстом).
+        let editor_rect = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(editor_rect, 0.0, theme.editor_background);
+        if let Some(row) = cursor_row {
+            let vis_start = state.scroll_row;
+            if row >= vis_start {
+                let rel = row - vis_start;
+                let top = editor_rect.top() + 4.0; // отступ TextEdit
+                let y0 = top + rel as f32 * ROW_HEIGHT;
+                let y1 = y0 + ROW_HEIGHT;
+                if y1 <= editor_rect.bottom() {
+                    let r = egui::Rect::from_min_max(
+                        egui::pos2(editor_rect.left(), y0),
+                        egui::pos2(editor_rect.right(), y1),
+                    );
+                    ui.painter()
+                        .rect_filled(r, 0.0, theme.cursor_row.gamma_multiply(0.5));
+                }
+            }
+        }
+        let out = egui::TextEdit::multiline(&mut text)
+            .id(te_id)
+            .interactive(!doc_read_only)
+            .desired_width(f32::INFINITY)
+            .desired_rows(viewport_rows)
+            .margin(egui::Margin::same(4))
+            .background_color(egui::Color32::TRANSPARENT)
+            .lock_focus(true)
+            .layouter(&mut layouter)
+            .show(ui);
+
+        // Контекстное меню редактора (правый клик): отменить, повторить,
+        // копировать, вырезать, выделить всё.
+        let mut editor_menu_action: Option<EditorMenuAction> = None;
+        let sel_range = doc
+            .selections()
+            .first()
+            .filter(|s| s.len() > 0)
+            .map(|s| (s.start(), s.end()));
+        out.response.context_menu(|ui| {
+            if ui.button("Отменить (Ctrl+Z)").clicked() {
+                editor_menu_action = Some(EditorMenuAction::Undo);
+            }
+            if ui.button("Повторить (Ctrl+Y)").clicked() {
+                editor_menu_action = Some(EditorMenuAction::Redo);
+            }
+            ui.separator();
+            if ui.button("Скопировать (Ctrl+C)").clicked() {
+                editor_menu_action = Some(EditorMenuAction::Copy);
+            }
+            if ui.button("Вырезать (Ctrl+X)").clicked() {
+                editor_menu_action = Some(EditorMenuAction::Cut);
+            }
+            ui.separator();
+            if ui.button("Выделить всё (Ctrl+A)").clicked() {
+                editor_menu_action = Some(EditorMenuAction::SelectAll);
+            }
+        });
+        let mut status_msg: Option<String> = None;
+        let mut copied_text: Option<String> = None;
+        if let Some(action) = editor_menu_action {
+            match action {
+                EditorMenuAction::Undo => {
+                    if !doc.undo() {
+                        status_msg = Some("Отменить: нет операций".to_string());
+                    }
+                }
+                EditorMenuAction::Redo => {
+                    if !doc.redo() {
+                        status_msg = Some("Повторить: нет операций".to_string());
+                    }
+                }
+                EditorMenuAction::Copy => {
+                    if let Some((start, end)) = sel_range {
+                        let text = doc.text();
+                        if let Some(slice) = text.get(start..end) {
+                            copied_text = Some(slice.to_string());
+                            status_msg = Some("Скопировано в буфер обмена".to_string());
+                        }
+                    }
+                }
+                EditorMenuAction::Cut => {
+                    if let Some((start, end)) = sel_range {
+                        let text = doc.text();
+                        if let Some(slice) = text.get(start..end) {
+                            copied_text = Some(slice.to_string());
+                        }
+                        doc.delete_range(start, end);
+                        status_msg = Some("Вырезано в буфер обмена".to_string());
+                    }
+                }
+                EditorMenuAction::SelectAll => {
+                    let len = doc.len_end();
+                    doc.set_selections(vec![crate::document::Selection::new(0, len)]);
+                }
+            }
+        }
+        if let Some(text) = copied_text {
+            ui.ctx().copy_text(text);
+        }
+        // status_msg применяем после освобождения заимствования doc.
+        let menu_status = status_msg;
+
+        // Переключить своп по клику в гуттере; без своппа — перейти к строке.
+        if let Some(row) = gutter_click_row {
+            let offset = doc.rowcol_to_index(row, 0);
+            if doc.folds().iter().any(|f| f.start_row == row) {
+                editor::toggle_fold_at(doc, offset);
+            } else {
+                editor::set_single_cursor(doc, offset);
+                gutter_jump_row = Some(row);
+            }
+        }
+
+        let mut completion_want: Option<bool> = None;
+        // Сдвиг курсора egui за авто-отступ (применяется в конце функции,
+        // после всех использования `out`).
+        let mut cursor_adjust: Option<(egui::text::CCursorRange, egui::Id)> = None;
+        if out.response.changed() {
+            // Авто-отступ по Enter: добавляем отступ предыдущей строки
+            // и сдвигаем курсор egui за него.
+            if self.auto_indent && text.ends_with('\n') {
+                let indent = editor::indent_for_newline(&text);
+                if !indent.is_empty() {
+                    text.push_str(&indent);
+                    if let Some(cursor) = out.cursor_range {
+                        let new_idx = cursor.primary.index + indent.chars().count();
+                        cursor_adjust = Some((
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(new_idx),
+                                egui::text::CCursor::new(new_idx),
+                            ),
+                            te_id,
+                        ));
+                    }
+                }
+            }
+            // Автозакрытие скобок: при вводе открывающей скобки вставляется
+            // закрывающая, курсор остаётся между ними; при вводе закрывающей,
+            // за которой уже стоит такая же — курсор просто сдвигается вперёд.
+            let delta = if self.auto_close_brackets {
+                text.chars().count() - doc.text().chars().count()
+            } else {
+                0
+            };
+            if delta == 1 {
+                if let Some(cursor) = out.cursor_range {
+                    let idx = cursor.primary.index;
+                    if let Some(ch) = text.chars().nth(idx.saturating_sub(1)) {
+                        if editor::is_auto_pair_open(ch) {
+                            if let Some(close) = editor::auto_close_for(ch) {
+                                let byte =
+                                    text.char_indices().nth(idx).map(|(b, _)| b).unwrap_or(text.len());
+                                text.insert(byte, close);
+                            }
+                        } else if editor::is_auto_pair_close(ch) {
+                            let next = text.chars().nth(idx);
+                            if next == Some(ch) {
+                                let byte = text
+                                    .char_indices()
+                                    .nth(idx.saturating_sub(1))
+                                    .map(|(b, _)| b)
+                                    .unwrap_or(0);
+                                text.remove(byte);
+                                cursor_adjust = Some((
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(idx),
+                                        egui::text::CCursor::new(idx),
+                                    ),
+                                    te_id,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // Автодополнение: открываем при наборе идентификатора.
+            let last = text.chars().last();
+            completion_want = Some(match last {
+                Some(c) => c.is_alphanumeric() || c == '_' || c == '.',
+                None => false,
+            });
+            *doc.text_mut() = text;
+            doc.ensure_highlight();
+            doc.mark_dirty();
+        }
+
+        // Синхронизируем курсор: egui даёт character-index, а Document — byte-offset.
+        if let Some(cursor) = out.cursor_range {
+            let byte_pos = doc.char_to_byte(cursor.primary.index);
+            doc.sync_primary_cursor(byte_pos);
+        }
+
+        // Навигация по словами: Ctrl+←/→ — перемещение (и расширение
+        // выделения) по словам. Ожидаем, что egui не обрабатывает эти
+        // сочетания само, поэтому делаем перемещение на уровне документа.
+        if out.response.has_focus() {
+            let ctrl_no_shift = ui.ctx().input(|i| i.modifiers.ctrl && !i.modifiers.shift);
+            if ctrl_no_shift {
+                let cur_text = doc.text();
+                let text_len = cur_text.chars().count();
+                let primary = doc
+                    .selections()
+                    .first()
+                    .map(|s| s.start())
+                    .unwrap_or(0);
+                let primary_char = cur_text[..primary.min(cur_text.len())].chars().count();
+                let new_char = if ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                    editor::word_left(cur_text, primary_char)
+                } else if ui.ctx().input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                    editor::word_right(cur_text, primary_char)
+                } else {
+                    primary_char
+                };
+                if new_char != primary_char {
+                    let new_byte = doc.char_to_byte(new_char.min(text_len));
+                    doc.set_selections(vec![crate::document::Selection::cursor(new_byte)]);
+                    cursor_adjust = Some((
+                        egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(new_char),
+                            egui::text::CCursor::new(new_char),
+                        ),
+                        te_id,
+                    ));
+                }
+            }
+        }
+
+        // Smart Home/End: переход к первому/последнему символу строки
+        // (как в VS Code). Shift — расширение выделения.
+        if out.response.has_focus()
+            && !ui.ctx().input(|i| i.modifiers.ctrl || i.modifiers.alt)
+        {
+            let cur_text = doc.text().to_string();
+            let (cur_row, _) = doc
+                .selections()
+                .first()
+                .map(|s| doc.char_index_to_rowcol_pub(s.start()))
+                .unwrap_or((0, 0));
+            if ui.ctx().input(|i| i.key_pressed(egui::Key::Home)) {
+                let new_char = editor::line_first_char(&cur_text, cur_row);
+                let new_byte = doc.char_to_byte(new_char);
+                let extend = ui.ctx().input(|i| i.modifiers.shift);
+                let old_anchor = doc
+                    .selections()
+                    .first()
+                    .map(|s| s.anchor)
+                    .unwrap_or(new_byte);
+                let head = if extend { new_byte } else { old_anchor };
+                doc.set_selections(vec![crate::document::Selection::new(
+                    if extend { old_anchor } else { new_byte },
+                    head,
+                )]);
+                cursor_adjust = Some((
+                    egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(new_char),
+                        egui::text::CCursor::new(new_char),
+                    ),
+                    te_id,
+                ));
+            }
+            if ui.ctx().input(|i| i.key_pressed(egui::Key::End)) {
+                let new_char = editor::line_last_char(&cur_text, cur_row);
+                let new_byte = doc.char_to_byte(new_char);
+                let extend = ui.ctx().input(|i| i.modifiers.shift);
+                let old_anchor = doc
+                    .selections()
+                    .first()
+                    .map(|s| s.anchor)
+                    .unwrap_or(new_byte);
+                let head = if extend { new_byte } else { old_anchor };
+                doc.set_selections(vec![crate::document::Selection::new(
+                    if extend { old_anchor } else { new_byte },
+                    head,
+                )]);
+                cursor_adjust = Some((
+                    egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(new_char),
+                        egui::text::CCursor::new(new_char),
+                    ),
+                    te_id,
+                ));
+            }
+        }
+
+        // Мультикурсор: Alt+клик в тексте добавляет курсор.
+        if out.response.clicked() && ui.ctx().input(|i| i.modifiers.alt) {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                if let Some(char_idx) = char_index_at_pointer(&out, mouse) {
+                    editor::add_cursor(doc, doc.char_to_byte(char_idx));
+                }
+            }
+        }
+
+        // Двойный клик — выделение слова под курсором.
+        if out.response.double_clicked() {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                if let Some(char_idx) = char_index_at_pointer(&out, mouse) {
+                    if let Some((start, end)) = editor::word_bounds(doc.text(), char_idx) {
+                        let byte_start = doc.char_to_byte(start);
+                        let byte_end = doc.char_to_byte(end);
+                        doc.set_selections(vec![crate::document::Selection::new(
+                            byte_start, byte_end,
+                        )]);
+                    }
+                }
+            }
+        }
+
+        // Переход к определению символа: Ctrl+клик на идентификаторе.
+        let mut goto_def_row: Option<usize> = None;
+        if out.response.clicked()
+            && ui.ctx().input(|i| i.modifiers.ctrl && !i.modifiers.shift)
+        {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                if let Some(char_idx) = char_index_at_pointer(&out, mouse) {
+                    let text = doc.text();
+                    // Извлечь слово под курсором.
+                    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+                    if char_idx < text.chars().count()
+                        && is_ident(text.chars().nth(char_idx).unwrap())
+                    {
+                        let chars: Vec<char> = text.chars().collect();
+                        let mut start = char_idx;
+                        while start > 0 && is_ident(chars[start - 1]) {
+                            start -= 1;
+                        }
+                        let mut end = char_idx;
+                        while end < chars.len() && is_ident(chars[end]) {
+                            end += 1;
+                        }
+                        let word: String = chars[start..end].iter().collect();
+                        // Найти символ с таким именем в файле.
+                        if let Some(sym) =
+                            pyintel::symbols(text)
+                                .into_iter()
+                                .find(|s| s.name == word && s.row != 1)
+                        {
+                            goto_def_row = Some(sym.row);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Применяем состояние автодополнения после окончания заимствования doc.
+        if let Some(open) = completion_want {
+            if open {
+                self.completion_open = true;
+                self.completion_selected = 0;
+            } else {
+                self.completion_open = false;
+            }
+        }
+
+        // Прокрутка к строке по клику в гуттере (без своппа).
+        if let Some(row) = gutter_jump_row {
+            state.scroll_row = row;
+            state.scroll_col = 0;
+        }
+
+        // Гуттер: подсветка строки курсора, номера строк и маркеры свопов
+        // (точные координаты по galley).
+        let bookmark_rows: Vec<usize> = match self.documents.get(doc_idx) {
+            Some(doc) => match doc.path() {
+                Some(p) => self
+                    .bookmarks
+                    .iter()
+                    .filter(|b| b.path == p)
+                    .map(|b| b.row)
+                    .collect(),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        self.render_gutter(ui, &out, &fold_rows, line_range, &line_starts, cursor_row, &bookmark_rows);
+
+        // Применить сдвиг курсора за авто-отступ (после использования out).
+        if let Some((range, id)) = cursor_adjust {
+            if let Some(mut st) = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id) {
+                st.cursor.set_char_range(Some(range));
+                st.store(ui.ctx(), id);
+            }
+        }
+
+        // Запомнить символ под указателем для hover-подсветки (на следующий
+        // кадр — layouter этого кадра уже собран). Только если указатель
+        // находится внутри TextEdit.
+        if out.response.contains_pointer() {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                state.hover_char = char_index_at_pointer(&out, mouse);
+            }
+        }
+
+        // Переход к определению символа (Ctrl+клик) — после освобождения doc.
+        if let Some(row) = goto_def_row {
+            if let Some(d) = self.documents.get_mut(doc_idx) {
+                let row = row.min(d.line_count().saturating_sub(1));
+                editor::set_single_cursor(d, d.rowcol_to_index(row, 0));
+            }
+            state.scroll_row = row;
+            state.scroll_col = 0;
+        }
+
+        // Применить статус контекстного меню (после освобождения doc).
+        if let Some(msg) = menu_status {
+            self.push_status(msg);
+        }
+    }
+
+    /// Отрисовать разделённый редактор: два редактора с разделителем,
+    /// который можно перетаскивать. Ориентация задаётся `split_vertical`
+    /// (вертикальная — панели сверху/снизу, горизонтальная — слева/справа).
+    fn render_split_editor(&mut self, ui: &mut egui::Ui) {
+        let height = ui.available_height();
+        let width = ui.available_width();
+        let drag_w = 6.0;
+        if self.split_vertical {
+            // Вертикальная ориентация: верхняя панель + разделитель + нижняя.
+            let top_h = (height * self.split_ratio).max(60.0);
+            let top = ui.allocate_rect(
+                egui::Rect::from_min_max(
+                    egui::pos2(0.0, 0.0),
+                    egui::pos2(width, top_h),
+                ),
+                egui::Sense::click_and_drag(),
+            );
+            if top.rect.min.y < height - drag_w {
+                let mut top_ui = ui.new_child(
+                    egui::UiBuilder::new().max_rect(top.rect).layout(egui::Layout::default()),
+                );
+                top_ui.set_min_size(top.rect.size());
+                let mut top_state = std::mem::take(&mut self.editor_state);
+                self.render_editor_pane(&mut top_ui, self.active, &mut top_state);
+                // Синхронная прокрутка: строка видимости слева передаётся
+                // в правую панель (если она отличается и синхронизация
+                // включена).
+                if self.sync_split_scroll
+                    && top_state.scroll_row != self.split_editor_state.scroll_row
+                {
+                    self.split_editor_state.scroll_row = top_state.scroll_row;
+                }
+                self.editor_state = top_state;
+            }
+            let drag_rect = egui::Rect::from_min_max(
+                egui::pos2(0.0, top_h),
+                egui::pos2(width, top_h + drag_w),
+            );
+            let drag = ui.allocate_rect(drag_rect, egui::Sense::click_and_drag());
+            if drag.dragged() {
+                if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                    if mouse.y >= drag_w && mouse.y <= height - drag_w {
+                        self.split_ratio = mouse.y / height;
+                    }
+                }
+            }
+            let bottom = ui.allocate_rect(
+                egui::Rect::from_min_max(
+                    egui::pos2(0.0, top_h + drag_w),
+                    egui::pos2(width, height),
+                ),
+                egui::Sense::click_and_drag(),
+            );
+            if bottom.rect.height() > 20.0 {
+                let mut bottom_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(bottom.rect)
+                        .layout(egui::Layout::default()),
+                );
+                bottom_ui.set_min_size(bottom.rect.size());
+                let mut bottom_state = std::mem::take(&mut self.split_editor_state);
+                self.render_editor_pane(
+                    &mut bottom_ui,
+                    self.split_doc,
+                    &mut bottom_state,
+                );
+                // Синхронная прокрутка: строка видимости справа передаётся
+                // в левую панель (если она отличается и синхронизация
+                // включена).
+                if self.sync_split_scroll
+                    && bottom_state.scroll_row != self.editor_state.scroll_row
+                {
+                    self.editor_state.scroll_row = bottom_state.scroll_row;
+                }
+                self.split_editor_state = bottom_state;
+            }
+            return;
+        }
+        // Горизонтальная ориентация: левая панель + разделитель + правая.
+        // Левая панель.
+        let left_w = (width * self.split_ratio).max(80.0);
+        let left = ui.allocate_rect(
+            egui::Rect::from_min_max(
+                egui::pos2(0.0, 0.0),
+                egui::pos2(left_w, height),
+            ),
+            egui::Sense::click_and_drag(),
+        );
+        if left.rect.min.x > 0.0 {
+            // Позиционируем sub-Ui левой панели.
+            let mut left_ui = ui.new_child(
+                egui::UiBuilder::new().max_rect(left.rect).layout(egui::Layout::default()),
+            );
+            left_ui.set_min_size(left.rect.size());
+            let mut left_state = std::mem::take(&mut self.editor_state);
+            self.render_editor_pane(
+                &mut left_ui,
+                self.active,
+                &mut left_state,
+            );
+            if self.sync_split_scroll
+                && left_state.scroll_row != self.split_editor_state.scroll_row
+            {
+                self.split_editor_state.scroll_row = left_state.scroll_row;
+            }
+            self.editor_state = left_state;
+        }
+        // Разделитель-полоса.
+        let drag_rect = egui::Rect::from_min_max(
+            egui::pos2(left_w, 0.0),
+            egui::pos2(left_w + drag_w, height),
+        );
+        let drag = ui.allocate_rect(drag_rect, egui::Sense::click_and_drag());
+        if drag.dragged() {
+            if let Some(mouse) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                if mouse.x >= drag_w && mouse.x <= width - drag_w {
+                    self.split_ratio = mouse.x / width;
+                }
+            }
+        }
+        // Правая панель.
+        let right = ui.allocate_rect(
+            egui::Rect::from_min_max(
+                egui::pos2(left_w + drag_w, 0.0),
+                egui::pos2(width, height),
+            ),
+            egui::Sense::click_and_drag(),
+        );
+        if right.rect.width() > 20.0 {
+            let mut right_ui = ui.new_child(
+                egui::UiBuilder::new().max_rect(right.rect).layout(egui::Layout::default()),
+            );
+            right_ui.set_min_size(right.rect.size());
+            let mut right_state = std::mem::take(&mut self.split_editor_state);
+            self.render_editor_pane(
+                &mut right_ui,
+                self.split_doc,
+                &mut right_state,
+            );
+            if self.sync_split_scroll
+                && right_state.scroll_row != self.editor_state.scroll_row
+            {
+                self.editor_state.scroll_row = right_state.scroll_row;
+            }
+            self.split_editor_state = right_state;
+        }
+    }
+
+    /// Отрисовать гуттер: подсветка строки курсора, номера строк и
+    /// маркеры свопов.
+    fn render_gutter(
+        &self,
+        ui: &mut egui::Ui,
+        out: &egui::widgets::text_edit::TextEditOutput,
+        fold_rows: &[(usize, bool)],
+        line_range: (usize, usize),
+        line_starts: &[usize],
+        cursor_row: Option<usize>,
+        bookmark_rows: &[usize],
+    ) {
+        if out.galley.rows.is_empty() {
+            return;
+        }
+        let row_h = out
+            .galley
+            .rows
+            .first()
+            .map(|r| r.row.height())
+            .unwrap_or(ROW_HEIGHT);
+        // Накопительные character-offset'ы по строкам galley (при обмотке
+        // одна строка документа может занимать несколько строк galley).
+        let mut cum = Vec::with_capacity(out.galley.rows.len() + 1);
+        cum.push(0);
+        for r in &out.galley.rows {
+            let prev = cum.last().copied().unwrap_or(0);
+            cum.push(prev + r.row.glyphs.len() + if r.row.ends_with_newline { 1 } else { 0 });
+        }
+        // Номер строки документа L рисуется в первой строке galley,
+        // содержащей начало строки L.
+        let row_of_line = |line: usize| -> Option<usize> {
+            let start = *line_starts.get(line)?;
+            let idx = cum.iter().position(|&c| c > start).unwrap_or(cum.len());
+            Some(idx.saturating_sub(1))
+        };
+        // Подсветка строки курсора: фон в зоне гуттера и акцентная
+        // полоса у левого края текста (между гуттером и текстом).
+        if self.cursor_line_highlight {
+            if let Some(line) = cursor_row {
+            if let Some(gidx) = row_of_line(line) {
+                if let Some(placed) = out.galley.rows.get(gidx) {
+                    let y0 = out.galley_pos.y + placed.pos.y - 2.0;
+                    let y1 = y0 + row_h + 4.0;
+                    let text_x = out.galley_pos.x;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(0.0, y0), egui::pos2(44.0, y1)),
+                        0.0,
+                        self.theme.cursor_row,
+                    );
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(44.0, y0),
+                            egui::pos2(text_x.min(48.0), y1),
+                        ),
+                        0.0,
+                        self.theme.accent,
+                    );
+                }
+            }
+            }
+        }
+        // Номерасы строк (правое выравнивание).
+        if self.show_line_numbers {
+            let num_x = out.galley_pos.x - 44.0 + 40.0;
+        for line in line_range.0..=line_range.1 {
+            if let Some(gidx) = row_of_line(line) {
+                if let Some(placed) = out.galley.rows.get(gidx) {
+                    let y = out.galley_pos.y + placed.pos.y + row_h * 0.5;
+                    ui.painter().text(
+                        egui::pos2(num_x, y),
+                        egui::Align2::RIGHT_CENTER,
+                        &line.to_string(),
+                        egui::FontId {
+                            size: 11.0,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        self.theme.gutter_text,
+                    );
+                }
+            }
+            }
+        }
+        // Маркеры свопов.
+        if self.show_fold_markers {
+            let marker_x = out.galley_pos.x - 44.0 + 4.0;
+        for (row, collapsed) in fold_rows {
+            if let Some(gidx) = row_of_line(*row) {
+                if let Some(placed) = out.galley.rows.get(gidx) {
+                    let y = out.galley_pos.y + placed.pos.y + row_h * 0.5;
+                    let marker = if *collapsed { "▼" } else { "▶" };
+                    ui.painter().text(
+                        egui::pos2(marker_x, y),
+                        egui::Align2::LEFT_CENTER,
+                        marker,
+                        egui::FontId {
+                            size: 11.0,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        self.theme.gutter_text,
+                    );
+                }
+            }
+            }
+        }
+        // Маркеры закладок (звёздочка в левой части гуттера).
+        if self.show_bookmark_markers {
+            let bm_x = out.galley_pos.x - 44.0 + 18.0;
+        for row in bookmark_rows {
+            if let Some(gidx) = row_of_line(*row) {
+                if let Some(placed) = out.galley.rows.get(gidx) {
+                    let y = out.galley_pos.y + placed.pos.y + row_h * 0.5;
+                    ui.painter().text(
+                        egui::pos2(bm_x, y),
+                        egui::Align2::LEFT_CENTER,
+                        "★",
+                        egui::FontId {
+                            size: 12.0,
+                            family: egui::text::FontFamily::Monospace,
+                        },
+                        self.theme.accent,
+                    );
+                }
+            }
+            }
+        }
+    }
+
+    /// Отрисовать терминал.
+    fn render_terminal(&mut self, ui: &mut egui::Ui) {
+        // История команд: ScrollArea с auto-прокруткой к концу — при
+        // добавлении нового вывода терминал сам следит за новыми
+        // строками, пока пользователь не скроллит вверх (stick_to_bottom).
+        let mut scroll = egui::ScrollArea::vertical();
+        if self.terminal_autoscroll {
+            scroll = scroll.stick_to_bottom(true);
+        }
+        scroll.auto_shrink([false, false])
+            .show(ui, |ui| {
+                let alt = ui.ctx().input(|i| i.modifiers.alt);
+                for (i, cmd) in self.terminal.history.iter().enumerate() {
+                    // Alt+перетаскивание — блочное выделение строк истории.
+                    let in_sel = self
+                        .terminal_sel
+                        .map(|(s, e)| i >= s && i <= e)
+                        .unwrap_or(false);
+                    let resp = ui.selectable_label(in_sel, format!("$ {}", cmd.text));
+                    if resp.drag_started() && alt {
+                        self.terminal_sel_anchor = Some(i);
+                        self.terminal_sel = Some((i, i));
+                    }
+                    if resp.dragged() && alt {
+                        if let Some(anchor) = self.terminal_sel_anchor {
+                            let (s, e) = (anchor.min(i), anchor.max(i));
+                            self.terminal_sel = Some((s, e));
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        self.terminal_sel_anchor = None;
+                    }
+                    if resp.clicked() && !alt {
+                        self.terminal_sel = None;
+                    }
+                    if !cmd.output.is_empty() {
+                        ui.indent("term_out", |ui| {
+                            ui.label(&cmd.output);
+                        });
+                    }
+                }
+            });
+        ui.separator();
+        // Поиск по истории команд (Ctrl+R) — панель с запросом и результатами.
+        if self.terminal_search {
+            self.render_terminal_search(ui);
+            ui.separator();
+        }
+        let mut input = self.terminal.input.clone();
+        let resp = ui.add(egui::TextEdit::singleline(&mut input).desired_width(f32::INFINITY));
+        if resp.changed() {
+            self.terminal.input = input;
+            // Редактирование ввода — навигация по истории сбрасывается.
+            self.terminal.history_pos = self.terminal.history.len();
+        }
+        // Навигация по истории стрелками вверх/вниз.
+        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            if let Some(prev) = self.terminal.previous_history() {
+                self.terminal.input = prev;
+                self.terminal.cursor = self.terminal.input.chars().count();
+            }
+        }
+        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            if let Some(next) = self.terminal.next_history() {
+                self.terminal.input = next;
+                self.terminal.cursor = self.terminal.input.chars().count();
+            }
+        }
+        // Автодополнение команд: подсказки под вводом, Tab — принять первую.
+        let completions = self.terminal.command_completions(&self.terminal.input);
+        let mut chosen_cmd: Option<String> = None;
+        if resp.has_focus() && !completions.is_empty() {
+            if ui.input(|i| i.key_pressed(egui::Key::Tab)) && completions.len() == 1 {
+                chosen_cmd = Some(completions[0].clone());
+            }
+            egui::Frame::group(&ui.style())
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for cmd in &completions {
+                                if ui.selectable_label(false, cmd.clone()).clicked() {
+                                    chosen_cmd = Some(cmd.clone());
+                                }
+                            }
+                        });
+                });
+        }
+        if let Some(cmd) = chosen_cmd {
+            self.terminal.input = cmd;
+            self.terminal.cursor = self.terminal.input.chars().count();
+            self.terminal.history_pos = self.terminal.history.len();
+        }
+        // Ctrl+Shift+C — копировать текст терминала в буфер обмена.
+        // Если есть блочное выделение (Alt+перетаскивание) — копируем
+        // только выделенный диапазон строк истории.
+        if ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::C)) {
+            let mut text = String::new();
+            if let Some((s, e)) = self.terminal_sel {
+                for cmd in self.terminal.history.iter().skip(s).take(e.saturating_sub(s) + 1) {
+                    text.push_str(&cmd.text);
+                    if !cmd.output.is_empty() {
+                        text.push('\n');
+                        text.push_str(&cmd.output);
+                    }
+                    text.push('\n');
+                }
+            } else {
+                for cmd in self.terminal.history.iter() {
+                    text.push_str(&cmd.text);
+                    if !cmd.output.is_empty() {
+                        text.push('\n');
+                        text.push_str(&cmd.output);
+                    }
+                    text.push('\n');
+                }
+            }
+            if !text.is_empty() {
+                ui.ctx().copy_text(text);
+                self.push_status("Текст терминала скопирован в буфер обмена".to_string());
+            }
+        }
+        // Ctrl+Shift+V — вставить текст из буфера обмена в ввод терминала.
+        // egui 0.32.3 не暴露 API чтения буфера обмена; используем
+        // ViewportCommand::RequestPaste — это эквивалент системного Ctrl+V,
+        // который вставляет текст в сосредоточенное TextEdit (наш ввод).
+        if resp.has_focus()
+            && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::V))
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        // Enter в активном поле ввода — выполнить команду.
+        if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let cmd = self.terminal.input.clone();
+            let result = crate::terminal::execute_command(&self.terminal.cwd, &cmd);
+            self.terminal.push_command(
+                cmd.clone(),
+                if result.text.is_empty() {
+                    format!("$ {cmd}")
+                } else {
+                    format!("$ {cmd}\n{}", result.text)
+                },
+                result.exit_code,
+            );
+            if let Some(cwd) = result.cwd {
+                self.terminal.cwd = cwd;
+            }
+            if let Some(path) = result.open_file {
+                if let Err(e) = self.open_file(&path) {
+                    self.terminal.push_command(
+                        "open".to_string(),
+                        format!("open: ошибка открытия: {e}"),
+                        Some(1),
+                    );
+                }
+            }
+            if result.clear {
+                self.terminal.history.clear();
+            }
+            self.terminal.clear();
+        }
+    }
+
+    /// Отрисовать панель поиска по истории команд терминала.
+    fn render_terminal_search(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("🔍 Поиск по истории (Ctrl+R)").small().color(self.theme.hint));
+        let mut query = self.terminal_search_query.clone();
+        let resp = ui.add(egui::TextEdit::singleline(&mut query).desired_width(f32::INFINITY));
+        if resp.changed() {
+            self.terminal_search_query = query;
+            self.terminal_search_index = 0;
+        }
+        // Поиск по истории.
+        let results = self.terminal.search_history(&self.terminal_search_query);
+        if results.is_empty() {
+            if !self.terminal_search_query.trim().is_empty() {
+                ui.label("Ничего не найдено");
+            }
+        } else {
+            // Навигация стрелками и выбор Enter.
+            let nav = if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                Some(1)
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                Some(-1)
+            } else {
+                None
+            };
+            if let Some(delta) = nav {
+                if !results.is_empty() {
+                    self.terminal_search_index = ((self.terminal_search_index as i64 + delta)
+                        .rem_euclid(results.len() as i64)) as usize;
+                }
+            }
+            egui::Frame::group(&ui.style())
+                .inner_margin(egui::Margin::same(2))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for (i, cmd) in results.iter().enumerate() {
+                                let resp = ui.selectable_label(
+                                    i == self.terminal_search_index,
+                                    cmd.clone(),
+                                );
+                                if resp.clicked() {
+                                    self.terminal_search_index = i;
+                                }
+                            }
+                        });
+                });
+            // Enter — вставить найденную команду во ввод.
+            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Some(cmd) = results.get(self.terminal_search_index) {
+                    self.terminal.input = cmd.clone();
+                    self.terminal.cursor = self.terminal.input.chars().count();
+                    self.terminal_search = false;
+                    self.terminal_search_query.clear();
+                    self.terminal_search_index = 0;
+                    self.push_status("Команда вставлена во ввод".to_string());
+                }
+            }
+        }
+    }
+
+    /// Отрисовать панель отладки.
+    fn render_debugger(&mut self, ui: &mut egui::Ui) {
+        // Информация о текущей строке активного файла для точки останова.
+        let bp_info = self.active_doc().and_then(|doc| {
+            let path = doc.path()?;
+            let row = doc
+                .selections()
+                .first()
+                .map(|s| doc.char_index_to_rowcol_pub(s.start()).0)?;
+            Some((path.display().to_string(), row))
+        });
+
+        let state_str = match self.debugger.state {
+            DebugState::Idle => "Ожидание",
+            DebugState::Running => "Выполнение",
+            DebugState::Paused { .. } => "Приостановлен",
+            DebugState::Finished => "Завершён",
+        };
+        ui.label(format!("Состояние: {state_str}"));
+        if let DebugState::Paused { row, file } = &self.debugger.state {
+            ui.label(format!("Строка: {row} ({file})"));
+        }
+        ui.separator();
+
+        // Кнопки управления.
+        ui.horizontal(|ui| {
+            if ui.button("Запустить").clicked() {
+                self.debugger.start();
+                self.push_status("Запуск отладки".to_string());
+            }
+            if ui.button("Продолжить").clicked() {
+                self.debugger.continue_run();
+            }
+            if ui.button("Шаг").clicked() {
+                self.debugger.step_over();
+            }
+            if ui.button("Внутрь").clicked() {
+                self.debugger.step_into();
+            }
+            if ui.button("Из").clicked() {
+                self.debugger.step_out();
+            }
+            if ui.button("Стоп").clicked() {
+                self.debugger.stop();
+                self.push_status("Остановка отладки".to_string());
+            }
+        });
+        if ui.button("Точку останова").clicked() {
+            if let Some((file, row)) = bp_info {
+                self.debugger.toggle_breakpoint(file, row);
+            }
+        }
+        ui.separator();
+
+        ui.heading("Переменные");
+        // Клонируем переменные — редактирование вызывает &mut self.
+        let vars: Vec<(String, String, String)> = self
+            .debugger
+            .variables
+            .values()
+            .map(|v| (v.name.clone(), v.value.clone(), v.type_name.clone()))
+            .collect();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (name, mut value, type_name) in vars {
+                ui.horizontal(|ui| {
+                    ui.label(name.clone());
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut value).desired_width(100.0))
+                        .changed()
+                    {
+                        self.debugger
+                            .set_variable(name.clone(), value.clone(), type_name.clone());
+                    }
+                });
+                ui.label(format!("тип: {type_name}"));
+            }
+        });
+        ui.separator();
+        ui.heading("Точки останова");
+        if self.debugger.breakpoints.is_empty() {
+            ui.label("Нет точек останова");
+        }
+        // Клонируем список точек останова — клики вызывают &mut self.
+        let bps = self.debugger.breakpoints.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for bp in &bps {
+                let label = format!("{}:{}", bp.file, bp.row);
+                if ui.selectable_label(false, label).clicked() {
+                    // Клик по точке останова — открыть файл и перейти к строке.
+                    let path = std::path::PathBuf::from(&bp.file);
+                    if let Err(e) = self.open_file(&path) {
+                        self.push_status(format!("Ошибка открытия: {e}"));
+                    } else {
+                        self.jump_to_row(bp.row);
+                        self.push_status("Переход к точке останова".to_string());
+                    }
+                }
+            }
+        });
+        if ui.button("Очистить точки останова").clicked() {
+            self.debugger.breakpoints.clear();
+            self.push_status("Точки останова очищены".to_string());
+        }
+    }
+}
+
+/// Краткий путь к файлу: относительно корня проекта или просто имя.
+fn short_path(root: &std::path::Path, path: &std::path::Path) -> String {
+    if let Ok(rel) = path.strip_prefix(root) {
+        if !rel.as_os_str().is_empty() {
+            return rel.display().to_string();
+        }
+    }
+    path.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Обрезать текст до max символов с многоточием.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("…");
+        out
+    }
+}
+
+/// Иконка файла по расширению (простые эмодзи).
+fn file_icon(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("py") => "🐍",
+        Some("rs") => "🦀",
+        Some("js") | Some("ts") => "📜",
+        Some("json") => "⚙️",
+        Some("md") => "📝",
+        Some("toml") => "📋",
+        Some("txt") => "📄",
+        Some("png") | Some("jpg") | Some("jpeg") | Some("gif") | Some("svg") => "🖼️",
+        _ => "📄",
+    }
+}

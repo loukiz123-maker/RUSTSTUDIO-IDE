@@ -1,0 +1,24 @@
+# Rust/Cargo
+/target/
+**/*.rs.bk
+
+# Сборки и артефакты
+*.exe
+*.dll
+*.so
+*.dylib
+
+# IDE/editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
