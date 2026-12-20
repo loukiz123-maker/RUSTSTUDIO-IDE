@@ -125,6 +125,9 @@ pub struct RustStudioApp {
     /// проекту» (перезаписываются файлы на диске — чтобы не потерять
     /// данные без явного подтверждения).
     confirm_replace_all: bool,
+    /// Элемент, удаление которого требует подтверждения (деструктивная
+    /// операция — чтобы не потерять пользовательские файлы случайно).
+    confirm_delete: Option<PathBuf>,
     /// Включить ли перенос строк в редакторе.
     word_wrap: bool,
     /// Размер шрифта редактора (масштаб Ctrl+= / Ctrl+-).
@@ -501,6 +504,7 @@ impl RustStudioApp {
             rename_value: String::new(),
             pending_close: None,
             confirm_replace_all: false,
+            confirm_delete: None,
             word_wrap: settings.word_wrap,
             font_size: settings.font_size,
             selected_path: None,
@@ -2784,6 +2788,24 @@ impl eframe::App for RustStudioApp {
                         self.delete_selected();
                     }
                 });
+                // Подтверждение удаления (деструктивная операция).
+                if let Some(p) = self.confirm_delete.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                format!("⚠ Удаление «{}»", p.display()),
+                            )
+                            .small()
+                            .color(self.theme.warning),
+                        );
+                        if ui.button("Подтвердить").clicked() {
+                            self.perform_delete(p);
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.confirm_delete = None;
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Фильтр").small().color(self.theme.hint));
                     let mut filter = self.explorer_filter.clone();
@@ -4874,6 +4896,22 @@ impl RustStudioApp {
             self.push_status("Нельзя удалить корень проекта".to_string());
             return;
         }
+        // Деструктивная операция: требовать подтверждения, чтобы не
+        // потерять пользовательские файлы случайно.
+        if self.confirm_delete.as_ref() != Some(&path) {
+            self.confirm_delete = Some(path.clone());
+            self.push_status(format!(
+                "Удаление «{}» — нажмите «Удалить» ещё раз для подтверждения",
+                path.display()
+            ));
+            return;
+        }
+        self.confirm_delete = None;
+        self.perform_delete(path);
+    }
+
+    /// Выполнить удаление уже подтверждённого элемента.
+    fn perform_delete(&mut self, path: PathBuf) {
         let result = if path.is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
