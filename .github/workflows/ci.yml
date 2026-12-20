@@ -52,18 +52,18 @@ jobs:
           name: ci-logs
           path: logs/
 
-      # При падении сборки/тестов пускаем лог ошибок обратно в ветку —
-      # чтобы читать диагностику через API (см. .ci-report/).
-      - name: Commit diagnostics on failure
+      # При падении сборки/тестов выводим ошибки как аннотации workflow —
+      # они видны в `gh run view`.
+      - name: Annotate failure
         if: failure()
         run: |
-          if [ ! -f .ci-report/build.log ] && [ -f logs/build.log ]; then
-            mkdir -p .ci-report
-            cp logs/build.log .ci-report/build.log
-            if [ -f logs/test.log ]; then cp logs/test.log .ci-report/test.log; fi
-            git config user.name "ci-diagnostics"
-            git config user.email "ci-diagnostics@users.noreply.github.com"
-            git add .ci-report
-            git commit -m "ci: diagnostics build/test log" || true
-            git push origin HEAD || true
+          if [ -f logs/build.log ]; then
+            grep -E "^error(\[|:)" logs/build.log | head -40 | while IFS= read -r line; do
+              echo "::error::build: $line"
+            done
+          fi
+          if [ -f logs/test.log ]; then
+            grep -E "^error(\[|:)|^failures:" logs/test.log | head -40 | while IFS= read -r line; do
+              echo "::error::test: $line"
+            done
           fi
