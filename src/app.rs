@@ -5616,16 +5616,16 @@ impl RustStudioApp {
             );
             // Все действия отключены: у отладки нет реального процесса.
             ui.horizontal(|ui| {
-                ui.add_enabled(false, ui.button("Запустить"));
-                ui.add_enabled(false, ui.button("Продолжить"));
-                ui.add_enabled(false, ui.button("Шаг"));
-                ui.add_enabled(false, ui.button("Внутрь"));
-                ui.add_enabled(false, ui.button("Из"));
-                ui.add_enabled(false, ui.button("Стоп"));
+                ui.add_enabled(false, egui::Button::new("Запустить"));
+                ui.add_enabled(false, egui::Button::new("Продолжить"));
+                ui.add_enabled(false, egui::Button::new("Шаг"));
+                ui.add_enabled(false, egui::Button::new("Внутрь"));
+                ui.add_enabled(false, egui::Button::new("Из"));
+                ui.add_enabled(false, egui::Button::new("Стоп"));
             });
-            ui.add_enabled(false, ui.button("Точку останова"));
+            ui.add_enabled(false, egui::Button::new("Точку останова"));
             ui.horizontal(|ui| {
-                ui.add_enabled(false, ui.button("Очистить точки останова"));
+                ui.add_enabled(false, egui::Button::new("Очистить точки останова"));
             });
             return;
         }
