@@ -496,6 +496,20 @@ fn test_filetree_build() {
 }
 
 #[test]
+fn test_filetree_count_files() {
+    use std::fs;
+    let root = temp_dir("treecount");
+    fs::create_dir_all(root.join("src").join("deep")).unwrap();
+    fs::write(root.join("src").join("main.py"), "x").unwrap();
+    fs::write(root.join("src").join("deep").join("a.py"), "y").unwrap();
+    fs::write(root.join("README.md"), "z").unwrap();
+    let tree = filetree::FileTree::build(&root);
+    // 3 файла: main.py, a.py, README.md (каталоги не считаются).
+    assert_eq!(tree.count_files(), 3);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn test_terminal_input_editing() {
     let mut term = Terminal::new();
     term.insert_text("echo");

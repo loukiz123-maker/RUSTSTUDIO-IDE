@@ -227,6 +227,19 @@ impl FileTree {
         &self.root_children
     }
 
+    /// Подсчитать число файлов в дереве (без каталогов).
+    pub fn count_files(&self) -> usize {
+        fn count(node: &FileNode) -> usize {
+            match node {
+                FileNode::Directory { children, .. } => {
+                    children.values().map(count).sum()
+                }
+                FileNode::File { .. } => 1,
+            }
+        }
+        self.root_children.values().map(count).sum()
+    }
+
     /// Найти узел по пути.
     pub fn find(&self, path: &Path) -> Option<&FileNode> {
         let mut current = &self.root_children;

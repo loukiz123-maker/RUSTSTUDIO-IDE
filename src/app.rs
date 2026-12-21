@@ -138,6 +138,10 @@ pub struct RustStudioApp {
     /// 1.0 — стандартный размер; применяется к шрифтам всего UI, а не
     /// только редактора (в отличие от `font_size`).
     ui_scale: f32,
+    /// Профиль сборки Cargo: «Debug» или «Release».
+    build_profile: String,
+    /// Диагностики последней сборки/проверки (для панели «Проблемы»).
+    diagnostics: Vec<crate::diagnostics::Diagnostic>,
     /// Выбранный в обозревателе путь (для удаления/переименования).
     selected_path: Option<std::path::PathBuf>,
     /// Запрос создания/переименования (окно ввода пути).
@@ -158,6 +162,8 @@ pub struct RustStudioApp {
     recent_projects: Vec<PathBuf>,
     /// Диалог «Открыть проект» (встроенный выбор каталога).
     open_project_dialog: Option<OpenProjectDialog>,
+    /// Открыто окно выбора профиля сборки (Debug / Release).
+    show_profile_dialog: bool,
     /// История навигации по открытым документам (для Alt+←/→).
     /// Хранит пути документов — устойчива к смещению индексов при
     /// закрытии вкладок.
@@ -253,14 +259,16 @@ pub struct RustStudioApp {
     split_vertical: bool,
 }
 
-/// Вкладка нижней панели: встроенная панель команд или панель вывода
-/// запущенных программ (разделение команд и вывода, как в IDE).
+/// Вкладка нижней панели: встроенная панель команд, панель вывода
+/// запущенных программ или панель диагностик (проблем).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BottomTab {
     /// Встроенная панель команд (история + ввод, не полноценный терминал).
     Commands,
     /// Панель вывода запущенных программ.
     Output,
+    /// Панель диагностик (ошибки/предупреждения последней сборки).
+    Problems,
 }
 
 /// Команда палитры команд (Ctrl+Shift+P).
@@ -429,6 +437,8 @@ pub struct Settings {
     pub minimap_selection_highlight: bool,
     /// Подсветка видимого диапазона в миникарте.
     pub minimap_viewport_highlight: bool,
+    /// Профиль сборки Cargo: «Debug» или «Release».
+    pub build_profile: String,
 }
 
 impl Default for Settings {
@@ -439,6 +449,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             word_wrap: false,
             recent_projects: Vec::new(),
+            build_profile: "Debug".to_string(),
             show_explorer: true,
             show_minimap: true,
             show_symbols: true,
@@ -469,6 +480,7 @@ impl Default for Settings {
             terminal_autoscroll: true,
             minimap_selection_highlight: true,
             minimap_viewport_highlight: true,
+            build_profile: "Debug".to_string(),
         }
     }
 }
@@ -647,6 +659,7 @@ impl RustStudioApp {
             show_minimap: settings.show_minimap,
             show_explorer: settings.show_explorer,
             open_project_dialog: None,
+            show_profile_dialog: false,
             recent_projects: settings
                 .recent_projects
                 .iter()
@@ -660,6 +673,8 @@ impl RustStudioApp {
             show_git_status: settings.show_git_status,
             minimap_selection_highlight: settings.minimap_selection_highlight,
             minimap_viewport_highlight: settings.minimap_viewport_highlight,
+            build_profile: settings.build_profile.clone(),
+            diagnostics: Vec::new(),
             show_hidden: settings.show_hidden,
             format_on_save: settings.format_on_save,
             terminal_autoscroll: settings.terminal_autoscroll,
@@ -783,6 +798,16 @@ impl RustStudioApp {
                     s.terminal_autoscroll = v.get("terminal_autoscroll").and_then(|x| x.as_bool()).unwrap_or(true);
                     s.minimap_selection_highlight = v.get("minimap_selection_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
                     s.minimap_viewport_highlight = v.get("minimap_viewport_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
+                    // Профиль сборки — только Debug/Release, иначе дефолт.
+                    let profile = v
+                        .get("build_profile")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Debug");
+                    s.build_profile = if profile == "Release" {
+                        "Release".to_string()
+                    } else {
+                        "Debug".to_string()
+                    };
                 },
                 Err(_) => {}
             },
@@ -829,6 +854,7 @@ impl RustStudioApp {
             "terminal_autoscroll": s.terminal_autoscroll,
             "minimap_selection_highlight": s.minimap_selection_highlight,
             "minimap_viewport_highlight": s.minimap_viewport_highlight,
+            "build_profile": s.build_profile,
         });
         if let Ok(json) = serde_json::to_string_pretty(&v) {
             if let Some(parent) = Self::settings_path().parent() {
@@ -877,6 +903,7 @@ impl RustStudioApp {
             terminal_autoscroll: self.terminal_autoscroll,
             minimap_selection_highlight: self.minimap_selection_highlight,
             minimap_viewport_highlight: self.minimap_viewport_highlight,
+            build_profile: self.build_profile.clone(),
         });
     }
 
@@ -1299,6 +1326,66 @@ impl RustStudioApp {
         self.push_status(format!("Проект открыт: {}", dir.display()));
     }
 
+    /// Закрыть проект: вернуться к пустому рабочему состоянию.
+    ///
+    /// Сохранённые вкладки закрываются (с подтверждением для dirty),
+    /// обозреватель и диагностики сбрасываются, корень остаётся
+    /// текущим каталогом. Не удаляет файлы.
+    fn close_project(&mut self) {
+        // Закрываем все вкладки, предложив сохранить dirty.
+        let dirty = self.documents.iter().any(|d| d.is_dirty());
+        if dirty {
+            self.push_status(
+                "Есть несохранённые вкладки — сначала сохраните их (Закрыть проект прервано)"
+                    .to_string(),
+            );
+            return;
+        }
+        self.documents.clear();
+        self.active = 0;
+        self.documents.push(Document::from_text(String::new()));
+        self.editor_state = EditorState::default();
+        self.split_active = false;
+        self.split_editor_state = EditorState::default();
+        self.diagnostics.clear();
+        self.file_tree = FileTree::build(&self.root);
+        self.refresh_git_status();
+        self.persist_settings();
+        self.push_status("Проект закрыт — пустое рабочее состояние".to_string());
+    }
+
+    /// Свойства проекта: краткая информация о корне и его типе.
+    fn show_project_properties(&mut self) {
+        let cargo = self.is_cargo_project();
+        let git = self.is_git_repo();
+        let file_count = self.file_tree.count_files();
+        self.push_status(format!(
+            "Проект: {} | Cargo: {} | Git: {} | Файлов: {}",
+            self.root.display(),
+            if cargo { "да" } else { "нет" },
+            if git { "да" } else { "нет" },
+            file_count
+        ));
+    }
+
+    /// Сбросить расположение панелей к значениям по умолчанию.
+    fn reset_layout(&mut self) {
+        self.show_explorer = true;
+        self.show_minimap = true;
+        self.show_symbols = true;
+        self.show_bookmarks = false;
+        self.show_tasks = true;
+        self.show_terminal = false;
+        self.show_debugger = false;
+        self.show_breadcrumbs = true;
+        self.show_search = false;
+        self.split_active = false;
+        self.sync_split_scroll = true;
+        self.word_wrap = false;
+        self.persist_settings();
+        self.push_status("Расположение сброшено к значениям по умолчанию".to_string());
+    }
+
     /// Проверить, доступен ли `python3` в PATH (без блокирования UI).
     fn python3_available() -> bool {
         std::process::Command::new("python3")
@@ -1368,6 +1455,204 @@ impl RustStudioApp {
         } else {
             self.push_status(format!("Сохранено: {saved} документов"));
         }
+    }
+
+    /// Проверить, доступен ли `cargo` в PATH.
+    fn cargo_available() -> bool {
+        std::process::Command::new("cargo")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Является ли корень проектом Cargo (есть Cargo.toml).
+    pub fn is_cargo_project(&self) -> bool {
+        self.root.join("Cargo.toml").is_file()
+    }
+
+    /// Является ли корень Git-репозиторием (есть .git).
+    pub fn is_git_repo(&self) -> bool {
+        self.root.join(".git").exists()
+    }
+
+    /// Запушить процесс с перехваченным stdout/stderr в рабочем потоке.
+    ///
+    /// Возвращает процесс и канал, по которому поступает вывод
+    /// (stdout+stderr). Используется для асинхронных сборок/запусков,
+    /// чтобы не блокировать интерфейс.
+    fn spawn_piped_process(
+        program: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+    ) -> std::io::Result<(std::process::Child, std::sync::mpsc::Receiver<String>)> {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        if let Some(c) = cwd {
+            cmd.current_dir(c);
+        }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn()?;
+        let mut pipe_tx = tx.clone();
+        if let Some(mut out) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match std::io::Read::read(&mut out, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            if pipe_tx.send(chunk).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        if let Some(mut err) = child.stderr.take() {
+            let err_tx = tx;
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match std::io::Read::read(&mut err, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            if err_tx.send(chunk).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        Ok((child, rx))
+    }
+
+    /// Асинхронно запустить процесс и добавить его в список запусков.
+    ///
+    /// Аргументы передаются как массив (без shell), поэтому пути с
+    /// пробелами и unicode обрабатываются безопасно.
+    fn start_process(
+        &mut self,
+        display: String,
+        program: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+    ) {
+        let display_for_status = display.clone();
+        match Self::spawn_piped_process(program, args, cwd) {
+            Ok((child, rx)) => {
+                self.runs.push(RunJob {
+                    command_line: display.clone(),
+                    child,
+                    rx,
+                    output: crate::terminal::OutputBuffer::new(),
+                    exit_code: None,
+                    finished: false,
+                    stopped: false,
+                });
+                self.show_terminal = true;
+                self.bottom_tab = BottomTab::Output;
+                self.push_status(format!("Запущено: {display_for_status}"));
+            }
+            Err(e) => {
+                let msg = format!("$ {display}\nзапуск не выполнен: {e}");
+                self.terminal.push_command(display.clone(), msg, Some(1));
+                self.show_terminal = true;
+                self.push_status(format!("Ошибка запуска «{display_for_status}»: {e}"));
+            }
+        }
+    }
+
+    /// Запустить команду Cargo в корне проекта.
+    ///
+    /// Аргументы передаются как массив (без shell) — безопасно для
+    /// путей и unicode. Профиль сборки берётся из настроек.
+    fn run_cargo(&mut self, args: &[&str], action: &str) {
+        if !Self::cargo_available() {
+            self.push_status(
+                "cargo не найден в PATH — установите Rust (rustup/cargo) для сборки"
+                    .to_string(),
+            );
+            return;
+        }
+        if !self.is_cargo_project() {
+            self.push_status(
+                "В каталоге проекта нет Cargo.toml — сборка Cargo недоступна"
+                    .to_string(),
+            );
+            return;
+        }
+        let display = format!("cargo {}", args.join(" "));
+        let cmd_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let cwd = self.root.clone();
+        self.start_process(display.clone(), "cargo", &cmd_args, Some(cwd.as_path()));
+        self.push_status(format!("{action}: cargo {}", args.join(" ")));
+    }
+
+    /// Сборка проекта (cargo build --profile).
+    fn cargo_build(&mut self) {
+        let profile = self.build_profile.clone();
+        self.run_cargo(&["build", "--profile", &profile], "Сборка");
+    }
+
+    /// Проверка (cargo check).
+    fn cargo_check(&mut self) {
+        self.run_cargo(&["check"], "Проверка");
+    }
+
+    /// Тесты (cargo test).
+    fn cargo_test(&mut self) {
+        let profile = self.build_profile.clone();
+        self.run_cargo(&["test", "--profile", &profile], "Тесты");
+    }
+
+    /// Запуск (cargo run).
+    fn cargo_run(&mut self) {
+        let profile = self.build_profile.clone();
+        self.run_cargo(&["run", "--profile", &profile], "Запуск");
+    }
+
+    /// Очистка (cargo clean).
+    fn cargo_clean(&mut self) {
+        self.run_cargo(&["clean"], "Очистка");
+    }
+
+    /// Сохранить разобранные диагностики из вывода процесса.
+    fn store_diagnostics(&mut self, output: &str) {
+        self.diagnostics = crate::diagnostics::parse_diagnostics(output);
+    }
+
+    /// Открыть файл диагностики и перейти к её строке.
+    fn jump_to_diagnostic(&mut self, idx: usize) {
+        let Some(diag) = self.diagnostics.get(idx).cloned() else {
+            return;
+        };
+        if diag.file.is_empty() || diag.line == 0 {
+            self.push_status(format!("Диагностика: {}", diag.message));
+            return;
+        }
+        // Путь может быть относительным к корню проекта.
+        let path = std::path::PathBuf::from(&diag.file);
+        let full = if path.is_absolute() {
+            path
+        } else {
+            self.root.join(&path)
+        };
+        let open_result = self.open_file(&full);
+        if let Err(_e) = open_result {
+            if let Err(e2) = self.open_file(std::path::Path::new(&diag.file)) {
+                self.push_status(format!("Не удалось открыть файл диагностики: {e2}"));
+                return;
+            }
+        }
+        self.jump_to_row(diag.line.saturating_sub(1));
     }
 
     /// Запустить активный файл асинхронно (python3 для .py, прямой
@@ -1498,6 +1783,9 @@ impl RustStudioApp {
     /// накапливает в буфере и проверяет `try_wait` — при завершении
     /// процесса фиксирует код возврата.
     fn poll_runs(&mut self) {
+        // Завершённые cargo-запуски — это источник диагностик:
+        // соберём их вывод, чтобы после цикла разобрать ошибки/предупреждения.
+        let mut cargo_outputs: Vec<String> = Vec::new();
         for job in self.runs.iter_mut() {
             // Собираем всё, что пришло из воркер-потоков.
             loop {
@@ -1519,6 +1807,15 @@ impl RustStudioApp {
                     }
                 }
             }
+            // Если это cargo-запуск и он завершился — сохраняем вывод
+                    // для парсинга диагностик (без заимствования self).
+                    if job.finished && job.command_line.starts_with("cargo ") {
+                        cargo_outputs.push(job.output.text().to_string());
+                    }
+        }
+        // Разбираем диагностики вне цикла (нужен &mut self).
+        for out in &cargo_outputs {
+            self.store_diagnostics(out);
         }
     }
 
@@ -2474,10 +2771,10 @@ impl eframe::App for RustStudioApp {
                 let _ = ui.menu_button("Файл", |ui| {
                     if ui.button("Открыть проект…").clicked() {
                         self.open_project_dialog = Some(OpenProjectDialog {
-                                path: String::new(),
-                                create: false,
-                                status: String::new(),
-                            });
+                            path: String::new(),
+                            create: false,
+                            status: String::new(),
+                        });
                     }
                     if ui.button("Открыть файл…").clicked() {
                         self.show_quick_open = true;
@@ -2509,6 +2806,9 @@ impl eframe::App for RustStudioApp {
                         self.duplicate_tab(self.active);
                     }
                     ui.separator();
+                    if ui.button("Закрыть проект").clicked() {
+                        self.close_project();
+                    }
                     if ui.button("Выйти").clicked() {
                         // Не теряем несохранённые файлы: при наличии
                         // черных вкладок предложим сначала сохранить.
@@ -2544,6 +2844,16 @@ impl eframe::App for RustStudioApp {
                     }
                     if ui.button("Выделить всё (Ctrl+A)").clicked() {
                         self.edit_select_all();
+                    }
+                    ui.separator();
+                    if ui.button("Найти (Ctrl+F)").clicked() {
+                        self.show_search = !self.show_search;
+                        self.persist_settings();
+                        self.push_status(format!("Панель поиска: {}", self.show_search));
+                    }
+                    if ui.button("Заменить (Ctrl+H)").clicked() {
+                        self.show_search = true;
+                        self.persist_settings();
                     }
                     ui.separator();
                     if ui.button("Перейти к строке (Ctrl+G)").clicked() {
@@ -2635,39 +2945,38 @@ impl eframe::App for RustStudioApp {
                     }
                 });
 
-                // ---------------- Вид ----------------
+                // ---------------- Вид (отображение редактора) ----------------
                 let _ = ui.menu_button("Вид", |ui| {
-                    if ui.button("Обозреватель").clicked() {
-                        self.show_explorer = !self.show_explorer;
-                        self.push_status(format!("Обозреватель: {}", self.show_explorer));
-                    }
                     if ui.button("Миникарта").clicked() {
                         self.show_minimap = !self.show_minimap;
+                        self.persist_settings();
                         self.push_status(format!("Миникарта: {}", self.show_minimap));
-                    }
-                    if ui.button("Символы").clicked() {
-                        self.show_symbols = !self.show_symbols;
-                        self.persist_settings();
-                    }
-                    if ui.button("Закладки").clicked() {
-                        self.show_bookmarks = !self.show_bookmarks;
-                        self.persist_settings();
-                    }
-                    if ui.button("Задачи").clicked() {
-                        self.show_tasks = !self.show_tasks;
-                        self.persist_settings();
-                    }
-                    if ui.button("Панель команд").clicked() {
-                        self.show_terminal = !self.show_terminal;
-                        self.persist_settings();
-                    }
-                    if ui.button("Панель отладки").clicked() {
-                        self.show_debugger = !self.show_debugger;
-                        self.persist_settings();
                     }
                     if ui.button("Хлебные крошки").clicked() {
                         self.show_breadcrumbs = !self.show_breadcrumbs;
+                        self.persist_settings();
                         self.push_status(format!("Хлебные крошки: {}", self.show_breadcrumbs));
+                    }
+                    if ui.button("Номерация строк").clicked() {
+                        self.show_line_numbers = !self.show_line_numbers;
+                        self.persist_settings();
+                    }
+                    if ui.button("Маркеры свопов").clicked() {
+                        self.show_fold_markers = !self.show_fold_markers;
+                        self.persist_settings();
+                    }
+                    if ui.button("Маркеры закладок").clicked() {
+                        self.show_bookmark_markers = !self.show_bookmark_markers;
+                        self.persist_settings();
+                    }
+                    ui.separator();
+                    if ui.button("Подсветка синтаксиса").clicked() {
+                        self.syntax_highlight = !self.syntax_highlight;
+                        self.persist_settings();
+                    }
+                    if ui.button("Подсветка строки курсора").clicked() {
+                        self.cursor_line_highlight = !self.cursor_line_highlight;
+                        self.persist_settings();
                     }
                     ui.separator();
                     if ui.button("Сплит-редактор").clicked() {
@@ -2691,72 +3000,72 @@ impl eframe::App for RustStudioApp {
                         self.persist_settings();
                         self.push_status(format!("Перенос строк: {}", self.word_wrap));
                     }
+                });
+
+                // ---------------- Проект ----------------
+                let _ = ui.menu_button("Проект", |ui| {
+                    if ui.button("Открыть проект…").clicked() {
+                        self.open_project_dialog = Some(OpenProjectDialog {
+                            path: String::new(),
+                            create: false,
+                            status: String::new(),
+                        });
+                    }
+                    if ui.button("Открыть другой проект…").clicked() {
+                        self.open_project_dialog = Some(OpenProjectDialog {
+                            path: String::new(),
+                            create: false,
+                            status: String::new(),
+                        });
+                    }
                     ui.separator();
-                    if ui.button("Свернуть панели").clicked() {
-                        self.show_explorer = false;
-                        self.show_minimap = false;
-                        self.show_symbols = false;
-                        self.show_bookmarks = false;
-                        self.show_tasks = false;
-                        self.show_debugger = false;
-                        self.show_breadcrumbs = false;
-                        self.persist_settings();
-                        self.push_status("Панели свернуты — откройте нужную во вкладке Вид".to_string());
+                    if ui.button("Обновить обозреватель").clicked() {
+                        self.refresh_tree();
+                        self.refresh_git_status();
+                        self.push_status("Обозреватель обновлён".to_string());
+                    }
+                    if ui.button("Свойства проекта").clicked() {
+                        self.show_project_properties();
+                    }
+                    if ui.button("Закрыть проект").clicked() {
+                        self.close_project();
+                    }
+                    ui.separator();
+                    if ui.button("Профиль сборки…").clicked() {
+                        self.show_profile_dialog = true;
                     }
                 });
 
-                // ---------------- Поиск ----------------
-                let _ = ui.menu_button("Поиск", |ui| {
-                    if ui.button("Найти (Ctrl+F)").clicked() {
-                        self.show_search = !self.show_search;
-                        self.persist_settings();
-                        self.push_status(format!("Панель поиска: {}", self.show_search));
+                // ---------------- Сборка ----------------
+                let _ = ui.menu_button("Сборка", |ui| {
+                    if ui.button("Сборка (Ctrl+Shift+B)").clicked() {
+                        self.cargo_build();
                     }
-                    if ui.button("Заменить (Ctrl+H)").clicked() {
-                        self.show_search = true;
-                        self.persist_settings();
+                    if ui.button("Проверка (cargo check)").clicked() {
+                        self.cargo_check();
                     }
-                    if ui.button("Найти по проекту").clicked() {
-                        self.search_project_mode = !self.search_project_mode;
-                        self.show_search = true;
-                        self.persist_settings();
-                        self.push_status(format!(
-                            "Поиск по проекту: {}",
-                            self.search_project_mode
-                        ));
+                    if ui.button("Тесты (cargo test)").clicked() {
+                        self.cargo_test();
+                    }
+                    if ui.button("Запустить (cargo run)").clicked() {
+                        self.cargo_run();
                     }
                     ui.separator();
-                    if ui.button("Следующее (F3)").clicked() {
-                        self.next_match(false);
-                    }
-                    if ui.button("Предыдущее (Shift+F3)").clicked() {
-                        self.next_match(true);
-                    }
-                });
-
-                // ---------------- Запуск ----------------
-                let _ = ui.menu_button("Запуск", |ui| {
-                    if ui.button("Запустить").clicked() {
-                        self.run_active_file();
+                    if ui.button("Очистить (cargo clean)").clicked() {
+                        self.cargo_clean();
                     }
                     if ui.button("Остановить").clicked() {
                         self.stop_all_runs();
                     }
                     ui.separator();
-                    if ui.button("Очистить вывод").clicked() {
-                        self.terminal.clear();
-                        self.push_status("Вывод очищен".to_string());
+                    if ui.button("Панель проблем").clicked() {
+                        self.show_terminal = true;
+                        self.bottom_tab = BottomTab::Problems;
                     }
                     if ui.button("Панель вывода").clicked() {
                         self.show_terminal = true;
                         self.bottom_tab = BottomTab::Output;
                         self.persist_settings();
-                        self.push_status("Открыта панель вывода".to_string());
-                    }
-                    if ui.button("Автосохранение").clicked() {
-                        self.autosave = !self.autosave;
-                        self.persist_settings();
-                        self.push_status(format!("Автосохранение: {}", self.autosave));
                     }
                 });
 
@@ -2792,8 +3101,8 @@ impl eframe::App for RustStudioApp {
                     }
                 });
 
-                // ---------------- Настройки ----------------
-                let _ = ui.menu_button("Настройки", |ui| {
+                // ---------------- Инструменты ----------------
+                let _ = ui.menu_button("Инструменты", |ui| {
                     let light = self.theme == crate::theme::light_theme();
                     if ui.button(if light { "Тёмная тема" } else { "Светлая тема" }).clicked() {
                         self.theme = if self.theme == Theme::default() {
@@ -2850,33 +3159,6 @@ impl eframe::App for RustStudioApp {
                         self.trailing_ws_highlight = !self.trailing_ws_highlight;
                         self.persist_settings();
                     }
-                    if ui.button("Подсветка синтаксиса").clicked() {
-                        self.syntax_highlight = !self.syntax_highlight;
-                        self.persist_settings();
-                    }
-                    if ui.button("Подсветка строки курсора").clicked() {
-                        self.cursor_line_highlight = !self.cursor_line_highlight;
-                        self.persist_settings();
-                    }
-                    ui.separator();
-                    if ui.button("Номерация строк").clicked() {
-                        self.show_line_numbers = !self.show_line_numbers;
-                        self.persist_settings();
-                    }
-                    if ui.button("Маркеры свопов").clicked() {
-                        self.show_fold_markers = !self.show_fold_markers;
-                        self.persist_settings();
-                    }
-                    if ui.button("Маркеры закладок").clicked() {
-                        self.show_bookmark_markers = !self.show_bookmark_markers;
-                        self.persist_settings();
-                    }
-                    if ui.button("Скрытые файлы").clicked() {
-                        self.show_hidden = !self.show_hidden;
-                        self.refresh_tree();
-                        self.persist_settings();
-                        self.push_status(format!("Скрытые файлы: {}", self.show_hidden));
-                    }
                     if ui.button("Форматирование при сохранении").clicked() {
                         self.format_on_save = !self.format_on_save;
                         self.persist_settings();
@@ -2885,10 +3167,72 @@ impl eframe::App for RustStudioApp {
                         self.terminal_autoscroll = !self.terminal_autoscroll;
                         self.persist_settings();
                     }
+                    if ui.button("Скрытые файлы").clicked() {
+                        self.show_hidden = !self.show_hidden;
+                        self.refresh_tree();
+                        self.persist_settings();
+                        self.push_status(format!("Скрытые файлы: {}", self.show_hidden));
+                    }
                     ui.separator();
+                    if ui.button("Проверка среды").clicked() {
+                        self.check_environment();
+                    }
+                    if ui.button("Палитра команд (Ctrl+Shift+P)").clicked() {
+                        self.show_palette = true;
+                        self.palette_query.clear();
+                        self.palette_index = 0;
+                    }
                     if ui.button("Сохранить настройки").clicked() {
                         self.persist_settings();
                         self.push_status("Настройки сохранены".to_string());
+                    }
+                });
+
+                // ---------------- Окно (панели и расположение) ----------------
+                let _ = ui.menu_button("Окно", |ui| {
+                    if ui.button("Обозреватель").clicked() {
+                        self.show_explorer = !self.show_explorer;
+                        self.persist_settings();
+                        self.push_status(format!("Обозреватель: {}", self.show_explorer));
+                    }
+                    if ui.button("Символы").clicked() {
+                        self.show_symbols = !self.show_symbols;
+                        self.persist_settings();
+                    }
+                    if ui.button("Закладки").clicked() {
+                        self.show_bookmarks = !self.show_bookmarks;
+                        self.persist_settings();
+                    }
+                    if ui.button("Задачи").clicked() {
+                        self.show_tasks = !self.show_tasks;
+                        self.persist_settings();
+                    }
+                    if ui.button("Панель команд").clicked() {
+                        self.show_terminal = !self.show_terminal;
+                        self.persist_settings();
+                    }
+                    if ui.button("Панель отладки").clicked() {
+                        self.show_debugger = !self.show_debugger;
+                        self.persist_settings();
+                    }
+                    if ui.button("Панель поиска").clicked() {
+                        self.show_search = !self.show_search;
+                        self.persist_settings();
+                    }
+                    ui.separator();
+                    if ui.button("Свернуть панели").clicked() {
+                        self.show_explorer = false;
+                        self.show_minimap = false;
+                        self.show_symbols = false;
+                        self.show_bookmarks = false;
+                        self.show_tasks = false;
+                        self.show_debugger = false;
+                        self.show_breadcrumbs = false;
+                        self.persist_settings();
+                        self.push_status("Панели свернуты — откройте нужную во вкладке Окно".to_string());
+                    }
+                    if ui.button("Сбросить расположение").clicked() {
+                        self.reset_layout();
                     }
                 });
 
@@ -2902,7 +3246,7 @@ impl eframe::App for RustStudioApp {
                     }
                     if ui.button("Краткая справка").clicked() {
                         self.push_status(
-                            "Ctrl+S — сохранить, Ctrl+F — поиск, Ctrl+P — открыть файл, F5 — запуск, F5 — отладка, Ctrl+W — закрыть вкладку"
+                            "Ctrl+S — сохранить, Ctrl+F — поиск, Ctrl+P — открыть файл, F5 — запуск/отладка, Ctrl+Shift+B — сборка, Ctrl+W — закрыть вкладку"
                                 .to_string(),
                         );
                     }
@@ -2914,15 +3258,15 @@ impl eframe::App for RustStudioApp {
                 ui.separator();
 
                 // ---------------- Панель инструментов ----------------
-                // Только четыре основные действия — остальное через меню
-                // и горячие клавиши.
+                // VS-подобная компактная панель: открыть/сохранить,
+                // профиль сборки, сборка, запуск и останов.
                 let resp = ui.button("📂 Открыть проект");
                 if resp.clicked() {
                     self.open_project_dialog = Some(OpenProjectDialog {
-                                path: String::new(),
-                                create: false,
-                                status: String::new(),
-                            });
+                            path: String::new(),
+                            create: false,
+                            status: String::new(),
+                        });
                 }
                 resp.on_hover_text("Выбрать каталог проекта (Файл → Открыть проект…)");
                 let resp = ui.button("💾 Сохранить");
@@ -2930,6 +3274,26 @@ impl eframe::App for RustStudioApp {
                     self.save_active();
                 }
                 resp.on_hover_text("Сохранить активный файл (Ctrl+S)");
+                // Профиль сборки (Debug / Release) — меню переключения.
+                let profile_label = self.build_profile.clone();
+                let resp = ui.menu_button(&profile_label, |ui| {
+                    if ui.button("Debug").clicked() {
+                        self.build_profile = "Debug".to_string();
+                        self.persist_settings();
+                        self.push_status("Профиль сборки: Debug".to_string());
+                    }
+                    if ui.button("Release").clicked() {
+                        self.build_profile = "Release".to_string();
+                        self.persist_settings();
+                        self.push_status("Профиль сборки: Release".to_string());
+                    }
+                });
+                resp.on_hover_text("Профиль сборки Cargo (Debug / Release)");
+                let resp = ui.button("🔨 Сборка");
+                if resp.clicked() {
+                    self.cargo_build();
+                }
+                resp.on_hover_text("Сборка проекта (cargo build, Ctrl+Shift+B)");
                 let resp = ui.button("▶ Запустить");
                 if resp.clicked() {
                     self.run_active_file();
@@ -3821,6 +4185,37 @@ impl eframe::App for RustStudioApp {
         // ---- Диалог «Открыть проект» ----
         self.render_open_project_dialog(ctx);
 
+        // ---- Окно выбора профиля сборки (Debug / Release) ----
+        if self.show_profile_dialog {
+            let mut open = self.show_profile_dialog;
+            egui::Window::new("Профиль сборки")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new("Профиль Cargo, который используется для сборки, тестов и запуска.")
+                            .small()
+                            .color(self.theme.hint),
+                    );
+                    ui.separator();
+                    let profile = self.build_profile.clone();
+                    if ui.selectable_label(profile == "Debug", "Debug").clicked() {
+                        self.build_profile = "Debug".to_string();
+                        self.persist_settings();
+                    }
+                    if ui.selectable_label(profile == "Release", "Release").clicked() {
+                        self.build_profile = "Release".to_string();
+                        self.persist_settings();
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Готово").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+            self.show_profile_dialog = open;
+        }
+
         // ---- Окно «Перейти к строке» (Ctrl+G) ----
         if self.show_goto {
             let mut open = self.show_goto;
@@ -4017,9 +4412,9 @@ impl eframe::App for RustStudioApp {
                 .resizable(true)
                 .default_height(180.0)
                 .show(ctx, |ui| {
-                    // Вкладки нижней панели: встроенная панель команд и
-                    // панель вывода запущенных программ (разделение команд
-                    // и вывода, как в IDE; панель команд — не терминал).
+                    // Вкладки нижней панели: встроенная панель команд,
+                    // панель вывода запущенных программ и панель
+                    // диагностик (проблем) — как в IDE.
                     ui.horizontal(|ui| {
                         let cmd_active = self.bottom_tab == BottomTab::Commands;
                         if ui.selectable_label(cmd_active, "Команды").clicked() {
@@ -4028,6 +4423,10 @@ impl eframe::App for RustStudioApp {
                         let out_active = self.bottom_tab == BottomTab::Output;
                         if ui.selectable_label(out_active, "Вывод").clicked() {
                             self.bottom_tab = BottomTab::Output;
+                        }
+                        let prob_active = self.bottom_tab == BottomTab::Problems;
+                        if ui.selectable_label(prob_active, "Проблемы").clicked() {
+                            self.bottom_tab = BottomTab::Problems;
                         }
                         ui.add_space(4.0);
                         // Кнопка очистки истории команд (только вкладка команд).
@@ -4045,6 +4444,13 @@ impl eframe::App for RustStudioApp {
                             ui.add_space(4.0);
                             if ui.small_button("▶ Вывод").clicked() {
                                 self.bottom_tab = BottomTab::Output;
+                            }
+                        }
+                        // Переключатель на вкладку проблем, если есть диагностики.
+                        if !self.diagnostics.is_empty() {
+                            ui.add_space(4.0);
+                            if ui.small_button("⚠ Проблемы").clicked() {
+                                self.bottom_tab = BottomTab::Problems;
                             }
                         }
                     });
@@ -4066,6 +4472,9 @@ impl eframe::App for RustStudioApp {
                                 self.render_runs(ui, f32::INFINITY);
                             }
                         }
+                        BottomTab::Problems => {
+                            self.render_problems(ui);
+                        }
                     }
                 });
         }
@@ -4084,6 +4493,17 @@ impl eframe::App for RustStudioApp {
         // ---- Строка состояния ----
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
+                // Проект: корневой каталог и тип (Cargo / Git).
+                let cargo = self.is_cargo_project();
+                let git = self.is_git_repo();
+                let project_label = format!(
+                    "Проект: {}{}{}",
+                    self.root.display(),
+                    if cargo { " · Cargo" } else { "" },
+                    if git { " · Git" } else { "" },
+                );
+                ui.label(egui::RichText::new(project_label).small());
+                ui.separator();
                 if let Some(doc) = self.active_doc() {
                     let (row, col) = match doc.selections().first() {
                         Some(s) => doc.char_index_to_rowcol_pub(s.start()),
@@ -4290,6 +4710,13 @@ impl RustStudioApp {
             && input.key_pressed(egui::Key::S)
         {
             self.start_save_as_dialog();
+        }
+        // Ctrl+Shift+B — сборка проекта (cargo build).
+        if input.modifiers.ctrl
+            && input.modifiers.shift
+            && input.key_pressed(egui::Key::B)
+        {
+            self.cargo_build();
         }
         // F2 — режим переименования.
         if input.key_pressed(egui::Key::F2) {
@@ -6702,6 +7129,65 @@ impl RustStudioApp {
     }
 
     /// Отрисовать панель поиска по истории команд терминала.
+    /// Отрисовать панель диагностик (ошибки/предупреждения последней
+    /// cargo-сборки/проверки). Клик по строке открывает файл и ходит
+    /// к соответствующей строке.
+    fn render_problems(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Проблем: {}", self.diagnostics.len()))
+                    .strong(),
+            );
+            if !self.diagnostics.is_empty() {
+                if ui.small_button("Очистить").clicked() {
+                    self.diagnostics.clear();
+                    self.push_status("Диагностики сброшены".to_string());
+                }
+            }
+        });
+        ui.separator();
+        if self.diagnostics.is_empty() {
+            ui.label(
+                egui::RichText::new(
+                    "Диагностики пока нет — запустите «Сборку» или «Проверку» (cargo) для отображения ошибок и предупреждений"
+                        .to_string(),
+                )
+                .small()
+                .color(self.theme.hint),
+            );
+            return;
+        }
+        let diags = self.diagnostics.clone();
+        egui::ScrollArea::vertical()
+            .max_height(320.0)
+            .show(ui, |ui| {
+                for (i, d) in diags.iter().enumerate() {
+                    let color = match d.severity {
+                        crate::diagnostics::Severity::Error => self.theme.error,
+                        crate::diagnostics::Severity::Warning => self.theme.warning,
+                        crate::diagnostics::Severity::Note => self.theme.hint,
+                    };
+                    ui.set_min_height(22.0);
+                    let resp = ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(d.severity.label())
+                                .small()
+                                .color(color),
+                        );
+                        let label = if d.line > 0 {
+                            format!("{}:{} — {}", d.file, d.line, d.message)
+                        } else {
+                            format!("{} — {}", d.file, d.message)
+                        };
+                        ui.label(egui::RichText::new(label).monospace());
+                    });
+                    if resp.clicked() {
+                        self.jump_to_diagnostic(i);
+                    }
+                }
+            });
+    }
+
     fn render_terminal_search(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("🔍 Поиск по истории (Ctrl+R)").small().color(self.theme.hint));
         let mut query = self.terminal_search_query.clone();

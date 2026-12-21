@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod diagnostics;
 mod debugger;
 mod document;
 mod editor;
