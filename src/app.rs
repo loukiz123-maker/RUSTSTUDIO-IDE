@@ -369,6 +369,66 @@ pub struct Settings {
     pub word_wrap: bool,
     /// Недавние проекты (корневые каталоги) для стартового экрана.
     pub recent_projects: Vec<String>,
+    /// Показывать панель-обозреватель.
+    pub show_explorer: bool,
+    /// Показывать миникарту.
+    pub show_minimap: bool,
+    /// Показывать панель символов.
+    pub show_symbols: bool,
+    /// Показывать панель закладок.
+    pub show_bookmarks: bool,
+    /// Показывать панель задач (TODO/FIXME).
+    pub show_tasks: bool,
+    /// Показывать панель команд/вывода.
+    pub show_terminal: bool,
+    /// Показывать панель отладки.
+    pub show_debugger: bool,
+    /// Показывать хлебные крошки.
+    pub show_breadcrumbs: bool,
+    /// Показывать панель поиска.
+    pub show_search: bool,
+    /// Показывать Git-статусы в обозревателе.
+    pub show_git_status: bool,
+    /// Синхронная прокрутка сплита.
+    pub sync_split_scroll: bool,
+    /// Режим сплита включён.
+    pub split_active: bool,
+    /// Отношение ширины левой панели сплита.
+    pub split_ratio: f32,
+    /// Ориентация сплита: true — вертикальный.
+    pub split_vertical: bool,
+    /// Автосохранение.
+    pub autosave: bool,
+    /// Авто-отступы.
+    pub auto_indent: bool,
+    /// Автозакрытие скобок.
+    pub auto_close_brackets: bool,
+    /// Подсветка парных скобок.
+    pub bracket_highlight: bool,
+    /// Подсветка слова под курсором.
+    pub word_highlight_enabled: bool,
+    /// Подсветка пробелов в конце строки.
+    pub trailing_ws_highlight: bool,
+    /// Подсветка синтаксиса.
+    pub syntax_highlight: bool,
+    /// Подсветка строки курсора.
+    pub cursor_line_highlight: bool,
+    /// Номерация строк.
+    pub show_line_numbers: bool,
+    /// Маркеры свопов.
+    pub show_fold_markers: bool,
+    /// Маркеры закладок.
+    pub show_bookmark_markers: bool,
+    /// Показывать скрытые файлы.
+    pub show_hidden: bool,
+    /// Форматирование при сохранении.
+    pub format_on_save: bool,
+    /// Автоскролл терминала.
+    pub terminal_autoscroll: bool,
+    /// Подсветка выделения в миникарте.
+    pub minimap_selection_highlight: bool,
+    /// Подсветка видимого диапазона в миникарте.
+    pub minimap_viewport_highlight: bool,
 }
 
 impl Default for Settings {
@@ -379,6 +439,36 @@ impl Default for Settings {
             ui_scale: 1.0,
             word_wrap: false,
             recent_projects: Vec::new(),
+            show_explorer: true,
+            show_minimap: true,
+            show_symbols: true,
+            show_bookmarks: false,
+            show_tasks: true,
+            show_terminal: false,
+            show_debugger: false,
+            show_breadcrumbs: true,
+            show_search: false,
+            show_git_status: true,
+            sync_split_scroll: true,
+            split_active: false,
+            split_ratio: 0.5,
+            split_vertical: false,
+            autosave: false,
+            auto_indent: true,
+            auto_close_brackets: true,
+            bracket_highlight: true,
+            word_highlight_enabled: true,
+            trailing_ws_highlight: true,
+            syntax_highlight: true,
+            cursor_line_highlight: true,
+            show_line_numbers: true,
+            show_fold_markers: true,
+            show_bookmark_markers: true,
+            show_hidden: false,
+            format_on_save: false,
+            terminal_autoscroll: true,
+            minimap_selection_highlight: true,
+            minimap_viewport_highlight: true,
         }
     }
 }
@@ -505,18 +595,18 @@ impl RustStudioApp {
             theme,
             editor_state: EditorState::default(),
             status_messages: VecDeque::new(),
-            show_search: false,
-            show_terminal: false,
+            show_search: settings.show_search,
+            show_terminal: settings.show_terminal,
             bottom_tab: BottomTab::Commands,
             terminal_search: false,
             terminal_search_query: String::new(),
             terminal_search_index: 0,
             terminal_sel: None,
             terminal_sel_anchor: None,
-            show_debugger: false,
+            show_debugger: settings.show_debugger,
             completion_open: false,
             completion_selected: 0,
-            show_symbols: true,
+            show_symbols: settings.show_symbols,
             symbols_filter: String::new(),
             show_goto: false,
             show_symbol_picker: false,
@@ -544,48 +634,48 @@ impl RustStudioApp {
             palette_query: String::new(),
             palette_index: 0,
             bookmarks: Vec::new(),
-            show_bookmarks: false,
+            show_bookmarks: settings.show_bookmarks,
             bookmarks_filter: String::new(),
-            show_tasks: true,
+            show_tasks: settings.show_tasks,
             tasks_filter: String::new(),
             properties_path: None,
-            autosave: false,
-            auto_indent: true,
-            bracket_highlight: true,
-            word_highlight_enabled: true,
-            trailing_ws_highlight: true,
-            show_minimap: true,
-            show_explorer: true,
+            autosave: settings.autosave,
+            auto_indent: settings.auto_indent,
+            bracket_highlight: settings.bracket_highlight,
+            word_highlight_enabled: settings.word_highlight_enabled,
+            trailing_ws_highlight: settings.trailing_ws_highlight,
+            show_minimap: settings.show_minimap,
+            show_explorer: settings.show_explorer,
             open_project_dialog: None,
             recent_projects: settings
                 .recent_projects
                 .iter()
                 .map(|s| PathBuf::from(s))
                 .collect(),
-            cursor_line_highlight: true,
-            show_breadcrumbs: true,
+            cursor_line_highlight: settings.cursor_line_highlight,
+            show_breadcrumbs: settings.show_breadcrumbs,
             show_properties: false,
-            auto_close_brackets: true,
-            sync_split_scroll: true,
-            show_git_status: true,
-            minimap_selection_highlight: true,
-            minimap_viewport_highlight: true,
-            show_hidden: false,
-            format_on_save: false,
-            terminal_autoscroll: true,
-            show_line_numbers: true,
-            syntax_highlight: true,
-            show_fold_markers: true,
-            show_bookmark_markers: true,
+            auto_close_brackets: settings.auto_close_brackets,
+            sync_split_scroll: settings.sync_split_scroll,
+            show_git_status: settings.show_git_status,
+            minimap_selection_highlight: settings.minimap_selection_highlight,
+            minimap_viewport_highlight: settings.minimap_viewport_highlight,
+            show_hidden: settings.show_hidden,
+            format_on_save: settings.format_on_save,
+            terminal_autoscroll: settings.terminal_autoscroll,
+            show_line_numbers: settings.show_line_numbers,
+            syntax_highlight: settings.syntax_highlight,
+            show_fold_markers: settings.show_fold_markers,
+            show_bookmark_markers: settings.show_bookmark_markers,
             frame_counter: 0,
             explorer_filter: String::new(),
             explorer_focus: None,
             git_status: std::collections::HashMap::new(),
-            split_active: false,
+            split_active: settings.split_active,
             split_doc: 0,
             split_editor_state: EditorState::default(),
-            split_ratio: 0.5,
-            split_vertical: false,
+            split_ratio: settings.split_ratio,
+            split_vertical: settings.split_vertical,
         };
         // Открыть переданные файлы.
         for file in files {
@@ -597,6 +687,13 @@ impl RustStudioApp {
             app.documents.push(Document::from_text(String::new()));
         }
         app.editor_state = editor::editor_state_for(&app.documents[app.active]);
+        // Если сплит включён в сохранённых настройках — возвращаем
+        // правую панель на активный документ и подготовить её состояние.
+        if app.split_active {
+            app.split_doc = app.active;
+            app.split_editor_state =
+                editor::editor_state_for(&app.documents[app.split_doc]);
+        }
         // Рабочий каталог терминала — корень проекта.
         app.terminal.cwd = app.root.clone();
         // Загрузить Git-статусы (если корень — Git-каталог).
@@ -639,26 +736,15 @@ impl RustStudioApp {
 
     /// Загружать настройки из ~/.ruststudio/settings.json.
     fn load_settings() -> Settings {
+        let mut s = Settings::default();
         match std::fs::read_to_string(Self::settings_path()) {
             Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(v) => Settings {
-                    light_theme: v
-                        .get("light_theme")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false),
-                    font_size: v
-                        .get("font_size")
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(14.0) as f32,
-                    ui_scale: v
-                        .get("ui_scale")
-                        .and_then(|x| x.as_f64())
-                        .unwrap_or(1.0) as f32,
-                    word_wrap: v
-                        .get("word_wrap")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(false),
-                    recent_projects: v
+                Ok(v) => {
+                    s.light_theme = v.get("light_theme").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.font_size = v.get("font_size").and_then(|x| x.as_f64()).unwrap_or(14.0) as f32;
+                    s.ui_scale = v.get("ui_scale").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
+                    s.word_wrap = v.get("word_wrap").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.recent_projects = v
                         .get("recent_projects")
                         .and_then(|x| x.as_array())
                         .map(|arr| {
@@ -666,12 +752,43 @@ impl RustStudioApp {
                                 .filter_map(|e| e.as_str().map(|s| s.to_string()))
                                 .collect()
                         })
-                        .unwrap_or_default(),
+                        .unwrap_or_default();
+                    s.show_explorer = v.get("show_explorer").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_minimap = v.get("show_minimap").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_symbols = v.get("show_symbols").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_bookmarks = v.get("show_bookmarks").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.show_tasks = v.get("show_tasks").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_terminal = v.get("show_terminal").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.show_debugger = v.get("show_debugger").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.show_breadcrumbs = v.get("show_breadcrumbs").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_search = v.get("show_search").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.show_git_status = v.get("show_git_status").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.sync_split_scroll = v.get("sync_split_scroll").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.split_active = v.get("split_active").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.split_ratio = v.get("split_ratio").and_then(|x| x.as_f64()).unwrap_or(0.5) as f32;
+                    s.split_vertical = v.get("split_vertical").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.autosave = v.get("autosave").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.auto_indent = v.get("auto_indent").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.auto_close_brackets = v.get("auto_close_brackets").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.bracket_highlight = v.get("bracket_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.word_highlight_enabled = v.get("word_highlight_enabled").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.trailing_ws_highlight = v.get("trailing_ws_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.syntax_highlight = v.get("syntax_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.cursor_line_highlight = v.get("cursor_line_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_line_numbers = v.get("show_line_numbers").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_fold_markers = v.get("show_fold_markers").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_bookmark_markers = v.get("show_bookmark_markers").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.show_hidden = v.get("show_hidden").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.format_on_save = v.get("format_on_save").and_then(|x| x.as_bool()).unwrap_or(false);
+                    s.terminal_autoscroll = v.get("terminal_autoscroll").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.minimap_selection_highlight = v.get("minimap_selection_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
+                    s.minimap_viewport_highlight = v.get("minimap_viewport_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
                 },
-                Err(_) => Settings::default(),
+                Err(_) => {}
             },
-            Err(_) => Settings::default(),
+            Err(_) => {}
         }
+        s
     }
 
     /// Сохранить настройки в ~/.ruststudio/settings.json.
@@ -682,6 +799,36 @@ impl RustStudioApp {
             "ui_scale": s.ui_scale,
             "word_wrap": s.word_wrap,
             "recent_projects": s.recent_projects,
+            "show_explorer": s.show_explorer,
+            "show_minimap": s.show_minimap,
+            "show_symbols": s.show_symbols,
+            "show_bookmarks": s.show_bookmarks,
+            "show_tasks": s.show_tasks,
+            "show_terminal": s.show_terminal,
+            "show_debugger": s.show_debugger,
+            "show_breadcrumbs": s.show_breadcrumbs,
+            "show_search": s.show_search,
+            "show_git_status": s.show_git_status,
+            "sync_split_scroll": s.sync_split_scroll,
+            "split_active": s.split_active,
+            "split_ratio": s.split_ratio,
+            "split_vertical": s.split_vertical,
+            "autosave": s.autosave,
+            "auto_indent": s.auto_indent,
+            "auto_close_brackets": s.auto_close_brackets,
+            "bracket_highlight": s.bracket_highlight,
+            "word_highlight_enabled": s.word_highlight_enabled,
+            "trailing_ws_highlight": s.trailing_ws_highlight,
+            "syntax_highlight": s.syntax_highlight,
+            "cursor_line_highlight": s.cursor_line_highlight,
+            "show_line_numbers": s.show_line_numbers,
+            "show_fold_markers": s.show_fold_markers,
+            "show_bookmark_markers": s.show_bookmark_markers,
+            "show_hidden": s.show_hidden,
+            "format_on_save": s.format_on_save,
+            "terminal_autoscroll": s.terminal_autoscroll,
+            "minimap_selection_highlight": s.minimap_selection_highlight,
+            "minimap_viewport_highlight": s.minimap_viewport_highlight,
         });
         if let Ok(json) = serde_json::to_string_pretty(&v) {
             if let Some(parent) = Self::settings_path().parent() {
@@ -691,7 +838,8 @@ impl RustStudioApp {
         }
     }
 
-    /// Сохранить текущие настройки (тема, шрифт, перенос).
+    /// Сохранить текущие настройки (тема, шрифт, масштаб, перенос и
+    /// все переключатели панелей/редакторских опций).
     fn persist_settings(&self) {
         self.save_settings(&Settings {
             light_theme: self.theme == crate::theme::light_theme(),
@@ -699,6 +847,36 @@ impl RustStudioApp {
             ui_scale: self.ui_scale,
             word_wrap: self.word_wrap,
             recent_projects: self.recent_projects.iter().map(|p| p.display().to_string()).collect(),
+            show_explorer: self.show_explorer,
+            show_minimap: self.show_minimap,
+            show_symbols: self.show_symbols,
+            show_bookmarks: self.show_bookmarks,
+            show_tasks: self.show_tasks,
+            show_terminal: self.show_terminal,
+            show_debugger: self.show_debugger,
+            show_breadcrumbs: self.show_breadcrumbs,
+            show_search: self.show_search,
+            show_git_status: self.show_git_status,
+            sync_split_scroll: self.sync_split_scroll,
+            split_active: self.split_active,
+            split_ratio: self.split_ratio,
+            split_vertical: self.split_vertical,
+            autosave: self.autosave,
+            auto_indent: self.auto_indent,
+            auto_close_brackets: self.auto_close_brackets,
+            bracket_highlight: self.bracket_highlight,
+            word_highlight_enabled: self.word_highlight_enabled,
+            trailing_ws_highlight: self.trailing_ws_highlight,
+            syntax_highlight: self.syntax_highlight,
+            cursor_line_highlight: self.cursor_line_highlight,
+            show_line_numbers: self.show_line_numbers,
+            show_fold_markers: self.show_fold_markers,
+            show_bookmark_markers: self.show_bookmark_markers,
+            show_hidden: self.show_hidden,
+            format_on_save: self.format_on_save,
+            terminal_autoscroll: self.terminal_autoscroll,
+            minimap_selection_highlight: self.minimap_selection_highlight,
+            minimap_viewport_highlight: self.minimap_viewport_highlight,
         });
     }
 
@@ -754,7 +932,10 @@ impl RustStudioApp {
             PaletteCommand::Delete => self.delete_selected(),
             PaletteCommand::Find | PaletteCommand::Replace => self.show_search = true,
             PaletteCommand::GotoLine => self.show_goto = true,
-            PaletteCommand::Symbols => self.show_symbols = !self.show_symbols,
+            PaletteCommand::Symbols => {
+                self.show_symbols = !self.show_symbols;
+                self.persist_settings();
+            }
             PaletteCommand::ToggleTheme => {
                 self.theme = if self.theme == Theme::default() {
                     crate::theme::light_theme()
@@ -772,9 +953,13 @@ impl RustStudioApp {
             PaletteCommand::ClearTerminal => {
                 self.terminal.clear();
             }
-            PaletteCommand::ToggleSplit => self.toggle_split(),
+            PaletteCommand::ToggleSplit => {
+                self.toggle_split();
+                self.persist_settings();
+            }
             PaletteCommand::ToggleTasks => {
                 self.show_tasks = !self.show_tasks;
+                self.persist_settings();
             }
             PaletteCommand::FormatDocument => {
                 if let Some(doc) = self.active_doc_mut() {
@@ -2462,18 +2647,23 @@ impl eframe::App for RustStudioApp {
                     }
                     if ui.button("Символы").clicked() {
                         self.show_symbols = !self.show_symbols;
+                        self.persist_settings();
                     }
                     if ui.button("Закладки").clicked() {
                         self.show_bookmarks = !self.show_bookmarks;
+                        self.persist_settings();
                     }
                     if ui.button("Задачи").clicked() {
                         self.show_tasks = !self.show_tasks;
+                        self.persist_settings();
                     }
                     if ui.button("Панель команд").clicked() {
                         self.show_terminal = !self.show_terminal;
+                        self.persist_settings();
                     }
                     if ui.button("Панель отладки").clicked() {
                         self.show_debugger = !self.show_debugger;
+                        self.persist_settings();
                     }
                     if ui.button("Хлебные крошки").clicked() {
                         self.show_breadcrumbs = !self.show_breadcrumbs;
@@ -2482,12 +2672,15 @@ impl eframe::App for RustStudioApp {
                     ui.separator();
                     if ui.button("Сплит-редактор").clicked() {
                         self.toggle_split();
+                        self.persist_settings();
                     }
                     if ui.button("Ориентация сплита").clicked() {
                         self.toggle_split_orientation();
+                        self.persist_settings();
                     }
                     if ui.button("Синхронная прокрутка").clicked() {
                         self.sync_split_scroll = !self.sync_split_scroll;
+                        self.persist_settings();
                         self.push_status(format!(
                             "Синхронная прокрутка сплита: {}",
                             self.sync_split_scroll
@@ -2507,6 +2700,7 @@ impl eframe::App for RustStudioApp {
                         self.show_tasks = false;
                         self.show_debugger = false;
                         self.show_breadcrumbs = false;
+                        self.persist_settings();
                         self.push_status("Панели свернуты — откройте нужную во вкладке Вид".to_string());
                     }
                 });
@@ -2515,14 +2709,17 @@ impl eframe::App for RustStudioApp {
                 let _ = ui.menu_button("Поиск", |ui| {
                     if ui.button("Найти (Ctrl+F)").clicked() {
                         self.show_search = !self.show_search;
+                        self.persist_settings();
                         self.push_status(format!("Панель поиска: {}", self.show_search));
                     }
                     if ui.button("Заменить (Ctrl+H)").clicked() {
                         self.show_search = true;
+                        self.persist_settings();
                     }
                     if ui.button("Найти по проекту").clicked() {
                         self.search_project_mode = !self.search_project_mode;
                         self.show_search = true;
+                        self.persist_settings();
                         self.push_status(format!(
                             "Поиск по проекту: {}",
                             self.search_project_mode
@@ -2553,10 +2750,12 @@ impl eframe::App for RustStudioApp {
                     if ui.button("Панель вывода").clicked() {
                         self.show_terminal = true;
                         self.bottom_tab = BottomTab::Output;
+                        self.persist_settings();
                         self.push_status("Открыта панель вывода".to_string());
                     }
                     if ui.button("Автосохранение").clicked() {
                         self.autosave = !self.autosave;
+                        self.persist_settings();
                         self.push_status(format!("Автосохранение: {}", self.autosave));
                     }
                 });
@@ -2589,6 +2788,7 @@ impl eframe::App for RustStudioApp {
                     }
                     if ui.button("Показать панель").clicked() {
                         self.show_debugger = !self.show_debugger;
+                        self.persist_settings();
                     }
                 });
 
@@ -2627,10 +2827,12 @@ impl eframe::App for RustStudioApp {
                     ui.separator();
                     if ui.button("Авто-отступы").clicked() {
                         self.auto_indent = !self.auto_indent;
+                        self.persist_settings();
                         self.push_status(format!("Авто-отступы: {}", self.auto_indent));
                     }
                     if ui.button("Автозакрытие скобок").clicked() {
                         self.auto_close_brackets = !self.auto_close_brackets;
+                        self.persist_settings();
                         self.push_status(format!(
                             "Автозакрытие скобок: {}",
                             self.auto_close_brackets
@@ -2638,39 +2840,50 @@ impl eframe::App for RustStudioApp {
                     }
                     if ui.button("Подсветка парных скобок").clicked() {
                         self.bracket_highlight = !self.bracket_highlight;
+                        self.persist_settings();
                     }
                     if ui.button("Подсветка слова").clicked() {
                         self.word_highlight_enabled = !self.word_highlight_enabled;
+                        self.persist_settings();
                     }
                     if ui.button("Подсветка пробелов в строке").clicked() {
                         self.trailing_ws_highlight = !self.trailing_ws_highlight;
+                        self.persist_settings();
                     }
                     if ui.button("Подсветка синтаксиса").clicked() {
                         self.syntax_highlight = !self.syntax_highlight;
+                        self.persist_settings();
                     }
                     if ui.button("Подсветка строки курсора").clicked() {
                         self.cursor_line_highlight = !self.cursor_line_highlight;
+                        self.persist_settings();
                     }
                     ui.separator();
                     if ui.button("Номерация строк").clicked() {
                         self.show_line_numbers = !self.show_line_numbers;
+                        self.persist_settings();
                     }
                     if ui.button("Маркеры свопов").clicked() {
                         self.show_fold_markers = !self.show_fold_markers;
+                        self.persist_settings();
                     }
                     if ui.button("Маркеры закладок").clicked() {
                         self.show_bookmark_markers = !self.show_bookmark_markers;
+                        self.persist_settings();
                     }
                     if ui.button("Скрытые файлы").clicked() {
                         self.show_hidden = !self.show_hidden;
                         self.refresh_tree();
+                        self.persist_settings();
                         self.push_status(format!("Скрытые файлы: {}", self.show_hidden));
                     }
                     if ui.button("Форматирование при сохранении").clicked() {
                         self.format_on_save = !self.format_on_save;
+                        self.persist_settings();
                     }
                     if ui.button("Автоскролл терминала").clicked() {
                         self.terminal_autoscroll = !self.terminal_autoscroll;
+                        self.persist_settings();
                     }
                     ui.separator();
                     if ui.button("Сохранить настройки").clicked() {
@@ -3876,7 +4089,7 @@ impl eframe::App for RustStudioApp {
                         Some(s) => doc.char_index_to_rowcol_pub(s.start()),
                         None => (0, 0),
                     };
-                    ui.label(format!("Строка {row}, Столбец {col}"));
+                    ui.label(format!("Строка {}, Столбец {}", row + 1, col + 1));
                     // Если есть выделение, показываем его диапазон.
                     let sel_range_info = doc.selections().first().and_then(|s| {
                         if s.start() != s.end() {
@@ -3947,6 +4160,7 @@ impl eframe::App for RustStudioApp {
                 );
                 if resp.clicked() {
                     self.show_terminal = !self.show_terminal;
+                    self.persist_settings();
                 }
                                 if self.show_terminal {
                     ui.painter().rect_filled(resp.rect, 0.0, active_bg);
@@ -3959,6 +4173,7 @@ impl eframe::App for RustStudioApp {
                 );
                 if resp.clicked() {
                     self.show_debugger = !self.show_debugger;
+                    self.persist_settings();
                 }
                                 if self.show_debugger {
                     ui.painter().rect_filled(resp.rect, 0.0, active_bg);
@@ -3971,6 +4186,7 @@ impl eframe::App for RustStudioApp {
                 );
                 if resp.clicked() {
                     self.show_symbols = !self.show_symbols;
+                    self.persist_settings();
                 }
                                 if self.show_symbols {
                     ui.painter().rect_filled(resp.rect, 0.0, active_bg);
@@ -3983,6 +4199,7 @@ impl eframe::App for RustStudioApp {
                 );
                 if resp.clicked() {
                     self.show_bookmarks = !self.show_bookmarks;
+                    self.persist_settings();
                 }
                                 if self.show_bookmarks {
                     ui.painter().rect_filled(resp.rect, 0.0, active_bg);
@@ -3995,6 +4212,7 @@ impl eframe::App for RustStudioApp {
                 );
                 if resp.clicked() {
                     self.show_tasks = !self.show_tasks;
+                    self.persist_settings();
                 }
                                 if self.show_tasks {
                     ui.painter().rect_filled(resp.rect, 0.0, active_bg);
@@ -4007,6 +4225,7 @@ impl eframe::App for RustStudioApp {
                 );
                 if resp.clicked() {
                     self.show_search = !self.show_search;
+                    self.persist_settings();
                 }
                                 if self.show_search {
                     ui.painter().rect_filled(resp.rect, 0.0, active_bg);
@@ -4083,6 +4302,7 @@ impl RustStudioApp {
         // Ctrl+Alt+A — переключить автосохранение.
         if input.modifiers.ctrl && input.modifiers.alt && input.key_pressed(egui::Key::A) {
             self.autosave = !self.autosave;
+            self.persist_settings();
             self.push_status(format!("Автосохранение: {}", self.autosave));
         }
         // Ctrl+R — переключить режим поиска по истории команд терминала.
