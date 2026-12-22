@@ -99,7 +99,10 @@ impl Diagnostic {
 fn split_code(line: &str) -> (Option<String>, &str) {
     // Формат: `error[E0308]: сообщение` или `warning: сообщение`.
     if let Some(open) = line.find('[') {
-        if let Some(close) = line.find(']', open) {
+        // Искать `]` начиная с позиции `[`: `str::find` не принимает
+        // начальный индекс, поэтому ищем в подстроке и сдвигаем позицию.
+        if let Some(close_rel) = line[open..].find(']') {
+            let close = open + close_rel;
             let code = line[open + 1..close].to_string();
             let rest = line[close + 1..].trim_start_matches(':').trim_start();
             return (Some(code), rest);

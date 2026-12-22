@@ -4612,7 +4612,7 @@ impl eframe::App for RustStudioApp {
                             );
                         }
                         for t in &pkg.targets {
-                            let label = match t.kind {
+                            let label = match &t.kind {
                                 crate::cargo_build::TargetKind::Bin => {
                                     format!("  бинарник: {}", t.name)
                                 }
@@ -7708,7 +7708,7 @@ impl RustStudioApp {
                         };
                         ui.label(egui::RichText::new(label).monospace());
                     });
-                    if resp.clicked() {
+                    if resp.response.clicked() {
                         self.jump_to_diagnostic(i);
                     }
                 }
