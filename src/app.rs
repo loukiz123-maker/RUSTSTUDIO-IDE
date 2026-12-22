@@ -34,6 +34,18 @@ fn debugger_available() -> bool {
     crate::debugger::AVAILABLE
 }
 
+/// Подпись типа Cargo-цели для отображения в диалоге выбора цели.
+fn other_kind_label(kind: &crate::cargo_build::TargetKind) -> &'static str {
+    match kind {
+        crate::cargo_build::TargetKind::Bin => "бинарник",
+        crate::cargo_build::TargetKind::Lib => "библиотека",
+        crate::cargo_build::TargetKind::Example => "пример",
+        crate::cargo_build::TargetKind::Test => "тест",
+        crate::cargo_build::TargetKind::Bench => "бенч",
+        crate::cargo_build::TargetKind::Other(_) => "цель",
+    }
+}
+
 /// Вычислить character-index под указателем мыши в тексте TextEdit.
 fn char_index_at_pointer(out: &egui::widgets::text_edit::TextEditOutput, mouse: egui::Pos2) -> Option<usize> {
     if out.galley.rows.is_empty() {
@@ -140,6 +152,39 @@ pub struct RustStudioApp {
     ui_scale: f32,
     /// Профиль сборки Cargo: «Debug» или «Release».
     build_profile: String,
+    /// Выбранный пакет Cargo (настройка; пусто — весь workspace).
+    cargo_package: Option<String>,
+    /// Выбранный бинарник пакета (настройка; `--bin`).
+    cargo_bin: Option<String>,
+    /// Выбирать библиотеку пакета (настройка; `--lib`).
+    cargo_lib: bool,
+    /// Аргументы запуска артефакта (настройка).
+    cargo_run_args: String,
+    /// Рабочая папка запуска артефакта (настройка; пусто — корень проекта).
+    cargo_run_cwd: String,
+    /// Разобранный Cargo-workspace (обнаруживается при открытии проекта).
+    cargo_workspace: Option<crate::cargo_build::CargoWorkspace>,
+    /// Выбранная Cargo-цель (workspace, пакет, бинарник или библиотека).
+    cargo_selection: crate::cargo_build::CargoSelection,
+    /// Ошибка определения workspace (если `cargo metadata` не сошёлся).
+    cargo_detect_error: Option<String>,
+    /// Приём результата фонового определения workspace.
+    cargo_detect_rx:
+        Option<std::sync::mpsc::Receiver<Result<crate::cargo_build::CargoWorkspace, String>>>,
+    /// Открыт диалог выбора Cargo-цели.
+    show_cargo_target_dialog: bool,
+    /// Открыто окно подтверждения очистки target/.
+    show_cargo_clean_confirm: bool,
+    /// Открыто окно параметров запуска артефакта.
+    show_run_settings_dialog: bool,
+    /// Выполняется сборка/очистка Cargo (параллельные сборки запрещены).
+    cargo_build_active: bool,
+    /// Путь к артефакту последней успешной сборки (из сообщений Cargo).
+    last_artifact: Option<std::path::PathBuf>,
+    /// Требуется запустить артефакт после завершения сборки.
+    pending_run_after_build: bool,
+    /// Требуется выполнить сборку после завершения очистки (пересборка).
+    pending_rebuild_after_clean: bool,
     /// Диагностики последней сборки/проверки (для панели «Проблемы»).
     diagnostics: Vec<crate::diagnostics::Diagnostic>,
     /// Выбранный в обозревателе путь (для удаления/переименования).
@@ -366,6 +411,14 @@ pub struct Bookmark {
 
 /// Сохранённые настройки приложения (в ~/.ruststudio/settings.json).
 #[derive(Clone)]
+/// Настройки приложения: сохраняются в `~/.ruststudio/settings.json`.
+///
+/// Производится serde-сериализация: все поля имеют дефолты
+/// (`#[serde(default)]`), поэтому старый формат файла настроек
+/// (без новых полей) читается без потери данных — это миграция
+/// без разрушения существующих установок.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Settings {
     /// Если `true` — светлая тема.
     pub light_theme: bool,
@@ -439,6 +492,16 @@ pub struct Settings {
     pub minimap_viewport_highlight: bool,
     /// Профиль сборки Cargo: «Debug» или «Release».
     pub build_profile: String,
+    /// Выбранный пакет Cargo (пусто — весь workspace).
+    pub cargo_package: Option<String>,
+    /// Выбранный бинарник пакета (`--bin`), пусто — без уточнения.
+    pub cargo_bin: Option<String>,
+    /// Выбирать библиотеку пакета (`--lib`).
+    pub cargo_lib: bool,
+    /// Аргументы запуска артефакта (разделены пробелами, кавычки поддержаны).
+    pub cargo_run_args: String,
+    /// Рабочая папка запуска артефакта (пусто — корень проекта).
+    pub cargo_run_cwd: String,
 }
 
 impl Default for Settings {
@@ -449,7 +512,6 @@ impl Default for Settings {
             ui_scale: 1.0,
             word_wrap: false,
             recent_projects: Vec::new(),
-            build_profile: "Debug".to_string(),
             show_explorer: true,
             show_minimap: true,
             show_symbols: true,
@@ -481,6 +543,11 @@ impl Default for Settings {
             minimap_selection_highlight: true,
             minimap_viewport_highlight: true,
             build_profile: "Debug".to_string(),
+            cargo_package: None,
+            cargo_bin: None,
+            cargo_lib: false,
+            cargo_run_args: String::new(),
+            cargo_run_cwd: String::new(),
         }
     }
 }
@@ -554,6 +621,10 @@ pub struct RunJob {
     pub finished: bool,
     /// Остановлен ли процесс кнопкой «Стоп».
     pub stopped: bool,
+    /// Обработаны ли вывод и последствия для Cargo (диагностики,
+    /// артефакты, цепочки) — чтобы завершенный cargo-запуск
+    /// обрабатывался один раз, а не каждый кадр.
+    pub cargo_handled: bool,
 }
 
 /// Сессия отладки Python (`python3 -m pdb`).
@@ -674,6 +745,22 @@ impl RustStudioApp {
             minimap_selection_highlight: settings.minimap_selection_highlight,
             minimap_viewport_highlight: settings.minimap_viewport_highlight,
             build_profile: settings.build_profile.clone(),
+            cargo_package: settings.cargo_package.clone(),
+            cargo_bin: settings.cargo_bin.clone(),
+            cargo_lib: settings.cargo_lib,
+            cargo_run_args: settings.cargo_run_args.clone(),
+            cargo_run_cwd: settings.cargo_run_cwd.clone(),
+            cargo_workspace: None,
+            cargo_selection: crate::cargo_build::CargoSelection::Workspace,
+            cargo_detect_error: None,
+            cargo_detect_rx: None,
+            show_cargo_target_dialog: false,
+            show_cargo_clean_confirm: false,
+            show_run_settings_dialog: false,
+            cargo_build_active: false,
+            last_artifact: None,
+            pending_run_after_build: false,
+            pending_rebuild_after_clean: false,
             diagnostics: Vec::new(),
             show_hidden: settings.show_hidden,
             format_on_save: settings.format_on_save,
@@ -750,67 +837,24 @@ impl RustStudioApp {
     }
 
     /// Загружать настройки из ~/.ruststudio/settings.json.
+    ///
+    /// serde-десериализация с дефолтами: файл старого формата (без
+    /// новых полей Cargo) читается без потери данных — миграция
+    /// прозрачна. Профиль сборки валидируется (только Debug/Release).
     fn load_settings() -> Settings {
         let mut s = Settings::default();
         match std::fs::read_to_string(Self::settings_path()) {
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(v) => {
-                    s.light_theme = v.get("light_theme").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.font_size = v.get("font_size").and_then(|x| x.as_f64()).unwrap_or(14.0) as f32;
-                    s.ui_scale = v.get("ui_scale").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32;
-                    s.word_wrap = v.get("word_wrap").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.recent_projects = v
-                        .get("recent_projects")
-                        .and_then(|x| x.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|e| e.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    s.show_explorer = v.get("show_explorer").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_minimap = v.get("show_minimap").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_symbols = v.get("show_symbols").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_bookmarks = v.get("show_bookmarks").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.show_tasks = v.get("show_tasks").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_terminal = v.get("show_terminal").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.show_debugger = v.get("show_debugger").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.show_breadcrumbs = v.get("show_breadcrumbs").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_search = v.get("show_search").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.show_git_status = v.get("show_git_status").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.sync_split_scroll = v.get("sync_split_scroll").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.split_active = v.get("split_active").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.split_ratio = v.get("split_ratio").and_then(|x| x.as_f64()).unwrap_or(0.5) as f32;
-                    s.split_vertical = v.get("split_vertical").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.autosave = v.get("autosave").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.auto_indent = v.get("auto_indent").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.auto_close_brackets = v.get("auto_close_brackets").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.bracket_highlight = v.get("bracket_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.word_highlight_enabled = v.get("word_highlight_enabled").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.trailing_ws_highlight = v.get("trailing_ws_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.syntax_highlight = v.get("syntax_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.cursor_line_highlight = v.get("cursor_line_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_line_numbers = v.get("show_line_numbers").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_fold_markers = v.get("show_fold_markers").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_bookmark_markers = v.get("show_bookmark_markers").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.show_hidden = v.get("show_hidden").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.format_on_save = v.get("format_on_save").and_then(|x| x.as_bool()).unwrap_or(false);
-                    s.terminal_autoscroll = v.get("terminal_autoscroll").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.minimap_selection_highlight = v.get("minimap_selection_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
-                    s.minimap_viewport_highlight = v.get("minimap_viewport_highlight").and_then(|x| x.as_bool()).unwrap_or(true);
-                    // Профиль сборки — только Debug/Release, иначе дефолт.
-                    let profile = v
-                        .get("build_profile")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("Debug");
-                    s.build_profile = if profile == "Release" {
-                        "Release".to_string()
-                    } else {
-                        "Debug".to_string()
-                    };
-                },
-                Err(_) => {}
-            },
+            Ok(text) => {
+                if let Ok(parsed) = serde_json::from_str::<Settings>(&text) {
+                    s = parsed;
+                }
+                // Профиль сборки — только Debug/Release, иначе дефолт.
+                s.build_profile = if s.build_profile == "Release" {
+                    "Release".to_string()
+                } else {
+                    "Debug".to_string()
+                };
+            }
             Err(_) => {}
         }
         s
@@ -818,45 +862,7 @@ impl RustStudioApp {
 
     /// Сохранить настройки в ~/.ruststudio/settings.json.
     fn save_settings(&self, s: &Settings) {
-        let v = serde_json::json!({
-            "light_theme": s.light_theme,
-            "font_size": s.font_size,
-            "ui_scale": s.ui_scale,
-            "word_wrap": s.word_wrap,
-            "recent_projects": s.recent_projects,
-            "show_explorer": s.show_explorer,
-            "show_minimap": s.show_minimap,
-            "show_symbols": s.show_symbols,
-            "show_bookmarks": s.show_bookmarks,
-            "show_tasks": s.show_tasks,
-            "show_terminal": s.show_terminal,
-            "show_debugger": s.show_debugger,
-            "show_breadcrumbs": s.show_breadcrumbs,
-            "show_search": s.show_search,
-            "show_git_status": s.show_git_status,
-            "sync_split_scroll": s.sync_split_scroll,
-            "split_active": s.split_active,
-            "split_ratio": s.split_ratio,
-            "split_vertical": s.split_vertical,
-            "autosave": s.autosave,
-            "auto_indent": s.auto_indent,
-            "auto_close_brackets": s.auto_close_brackets,
-            "bracket_highlight": s.bracket_highlight,
-            "word_highlight_enabled": s.word_highlight_enabled,
-            "trailing_ws_highlight": s.trailing_ws_highlight,
-            "syntax_highlight": s.syntax_highlight,
-            "cursor_line_highlight": s.cursor_line_highlight,
-            "show_line_numbers": s.show_line_numbers,
-            "show_fold_markers": s.show_fold_markers,
-            "show_bookmark_markers": s.show_bookmark_markers,
-            "show_hidden": s.show_hidden,
-            "format_on_save": s.format_on_save,
-            "terminal_autoscroll": s.terminal_autoscroll,
-            "minimap_selection_highlight": s.minimap_selection_highlight,
-            "minimap_viewport_highlight": s.minimap_viewport_highlight,
-            "build_profile": s.build_profile,
-        });
-        if let Ok(json) = serde_json::to_string_pretty(&v) {
+        if let Ok(json) = serde_json::to_string_pretty(s) {
             if let Some(parent) = Self::settings_path().parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -904,6 +910,11 @@ impl RustStudioApp {
             minimap_selection_highlight: self.minimap_selection_highlight,
             minimap_viewport_highlight: self.minimap_viewport_highlight,
             build_profile: self.build_profile.clone(),
+            cargo_package: self.cargo_package.clone(),
+            cargo_bin: self.cargo_bin.clone(),
+            cargo_lib: self.cargo_lib,
+            cargo_run_args: self.cargo_run_args.clone(),
+            cargo_run_cwd: self.cargo_run_cwd.clone(),
         });
     }
 
@@ -1324,6 +1335,11 @@ impl RustStudioApp {
         self.refresh_git_status();
         self.persist_settings();
         self.push_status(format!("Проект открыт: {}", dir.display()));
+        // Cargo-проект: определить workspace (cargo metadata) — без
+        // запуска сборки. Результат приходит фоново.
+        self.cargo_workspace = None;
+        self.cargo_detect_error = None;
+        self.detect_cargo_workspace();
     }
 
     /// Закрыть проект: вернуться к пустому рабочему состоянию.
@@ -1556,6 +1572,7 @@ impl RustStudioApp {
                     exit_code: None,
                     finished: false,
                     stopped: false,
+                    cargo_handled: false,
                 });
                 self.show_terminal = true;
                 self.bottom_tab = BottomTab::Output;
@@ -1573,55 +1590,281 @@ impl RustStudioApp {
     /// Запустить команду Cargo в корне проекта.
     ///
     /// Аргументы передаются как массив (без shell) — безопасно для
-    /// путей и unicode. Профиль сборки берётся из настроек.
-    fn run_cargo(&mut self, args: &[&str], action: &str) {
+    /// путей и unicode. Профиль сборки и цель берутся из настроек.
+    /// Параллельные сборки одного workspace запрещены: сборка
+    /// блокируется, пока не завершится текущая.
+    ///
+    /// Возвращает `true`, если процесс был запущен.
+    fn run_cargo(&mut self, args: &[String], action: &str) -> bool {
         if !Self::cargo_available() {
             self.push_status(
                 "cargo не найден в PATH — установите Rust (rustup/cargo) для сборки"
                     .to_string(),
             );
-            return;
+            return false;
         }
         if !self.is_cargo_project() {
             self.push_status(
                 "В каталоге проекта нет Cargo.toml — сборка Cargo недоступна"
                     .to_string(),
             );
-            return;
+            return false;
+        }
+        if self.cargo_build_active {
+            self.push_status(
+                "Сборка/очистка Cargo уже выполняется — дождитесь завершения".to_string(),
+            );
+            return false;
         }
         let display = format!("cargo {}", args.join(" "));
-        let cmd_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let cwd = self.root.clone();
-        self.start_process(display.clone(), "cargo", &cmd_args, Some(cwd.as_path()));
+        self.cargo_build_active = true;
+        self.start_process(display.clone(), "cargo", args, Some(cwd.as_path()));
         self.push_status(format!("{action}: cargo {}", args.join(" ")));
+        true
     }
 
-    /// Сборка проекта (cargo build --profile).
+    /// Сбросить цепочки фоновых действий (запуск артефакта после
+    /// сборки, пересборка после очистки). Вызывается в явных
+    /// действиях пользователя, чтобы старые цепочки не сработали на
+    /// новой команде. Цепочки, запущенные самим `finish_cargo_job`,
+    /// сбрасывать не нужно.
+    fn reset_cargo_chains(&mut self) {
+        self.pending_run_after_build = false;
+        self.pending_rebuild_after_clean = false;
+    }
+
+    /// Текущая Cargo-цель из настроек (workspace, если не задана).
+    fn cargo_selection(&self) -> crate::cargo_build::CargoSelection {
+        crate::cargo_build::selection_from(
+            &self.cargo_package,
+            &self.cargo_bin,
+            self.cargo_lib,
+            self.cargo_workspace
+                .as_ref()
+                .unwrap_or(&crate::cargo_build::CargoWorkspace {
+                    root: self.root.clone(),
+                    packages: Vec::new(),
+                }),
+        )
+    }
+
+    /// Установить Cargo-цель и сохранить в настройки.
+    fn set_cargo_selection(&mut self, selection: crate::cargo_build::CargoSelection) {
+        self.cargo_selection = selection.clone();
+        match &selection {
+            crate::cargo_build::CargoSelection::Workspace => {
+                self.cargo_package = None;
+                self.cargo_bin = None;
+                self.cargo_lib = false;
+            }
+            crate::cargo_build::CargoSelection::Package { package } => {
+                self.cargo_package = Some(package.clone());
+                self.cargo_bin = None;
+                self.cargo_lib = false;
+            }
+            crate::cargo_build::CargoSelection::Bin { package, name } => {
+                self.cargo_package = Some(package.clone());
+                self.cargo_bin = Some(name.clone());
+                self.cargo_lib = false;
+            }
+            crate::cargo_build::CargoSelection::Lib { package } => {
+                self.cargo_package = Some(package.clone());
+                self.cargo_bin = None;
+                self.cargo_lib = true;
+            }
+        }
+        self.persist_settings();
+        self.push_status(format!(
+            "Cargo-цель: {}",
+            crate::cargo_build::selection_label(&selection)
+        ));
+    }
+
+    /// Запустить фоновое определение Cargo-workspace.
+    ///
+    /// `cargo metadata --format-version 1 --no-deps` выполняется в
+    /// рабочем потоке (без блокировки UI); результат приходит по
+    /// каналу и фиксируется в `cargo_workspace`. При ошибке —
+    /// понятное сообщение в статус, без предположений.
+    fn detect_cargo_workspace(&mut self) {
+        if !Self::cargo_available() {
+            self.cargo_detect_error = Some(
+                "cargo не найден в PATH — установите Rust (rustup/cargo) для сборки"
+                    .to_string(),
+            );
+            return;
+        }
+        if !self.is_cargo_project() {
+            self.cargo_detect_error =
+                Some("В каталоге проекта нет Cargo.toml — не Cargo-проект".to_string());
+            return;
+        }
+        let root = self.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = crate::cargo_build::discover_workspace(&root);
+            let _ = tx.send(result);
+        });
+        self.cargo_detect_rx = Some(rx);
+    }
+
+    /// Собрать аргументы действия Cargo (профиль + цель).
+    fn cargo_action_args(
+        &self,
+        action: crate::cargo_build::CargoAction,
+    ) -> Vec<String> {
+        crate::cargo_build::build_args(action, &self.build_profile, &self.cargo_selection())
+    }
+
+    /// Аргументы сборки с JSON-сообщениями (для извлечения пути
+    /// артефакта). Диагностики рендерятся в plain-текст, поэтому
+    /// парсер диагностик продолжает работать.
+    fn cargo_build_args(&self) -> Vec<String> {
+        let mut args = self
+            .cargo_action_args(crate::cargo_build::CargoAction::Build);
+        args.push("--message-format".to_string());
+        args.push("json-render-diagnostics".to_string());
+        args
+    }
+
+    /// Сборка проекта (cargo build --profile, с учётом выбранной цели).
     fn cargo_build(&mut self) {
-        let profile = self.build_profile.clone();
-        self.run_cargo(&["build", "--profile", &profile], "Сборка");
+        self.reset_cargo_chains();
+        let args = self.cargo_build_args();
+        self.run_cargo(&args, "Сборка");
     }
 
-    /// Проверка (cargo check).
+    /// Пересборка: сначала очистка target/, потом сборка.
+    ///
+    /// Очистка выполняется через подтверждение (как при «Очистить»),
+    /// после успешного завершения запускается сборка.
+    fn cargo_rebuild(&mut self) {
+        if !Self::cargo_available() || !self.is_cargo_project() {
+            self.cargo_build();
+            return;
+        }
+        // Сбросить цепочку запуска, оставить/установить цепочку пересборки.
+        self.pending_run_after_build = false;
+        self.pending_rebuild_after_clean = true;
+        self.show_cargo_clean_confirm = true;
+    }
+
+    /// Проверка (cargo check — отдельное явное действие).
     fn cargo_check(&mut self) {
-        self.run_cargo(&["check"], "Проверка");
+        self.reset_cargo_chains();
+        let args = self.cargo_action_args(crate::cargo_build::CargoAction::Check);
+        self.run_cargo(&args, "Проверка");
     }
 
-    /// Тесты (cargo test).
+    /// Тесты (cargo test — отдельное явное действие).
     fn cargo_test(&mut self) {
-        let profile = self.build_profile.clone();
-        self.run_cargo(&["test", "--profile", &profile], "Тесты");
+        self.reset_cargo_chains();
+        let args = self.cargo_action_args(crate::cargo_build::CargoAction::Test);
+        self.run_cargo(&args, "Тесты");
     }
 
-    /// Запуск (cargo run).
+    /// Запуск через Cargo (cargo run — явное действие).
     fn cargo_run(&mut self) {
-        let profile = self.build_profile.clone();
-        self.run_cargo(&["run", "--profile", &profile], "Запуск");
+        self.reset_cargo_chains();
+        let args = self.cargo_action_args(crate::cargo_build::CargoAction::Run);
+        self.run_cargo(&args, "Запуск");
     }
 
-    /// Очистка (cargo clean).
+    /// Очистка (cargo clean) — с подтверждением.
+    ///
+    /// Показывает, что будет очищено (только `target/` выбранного
+    /// workspace), и требует подтверждения. Исходники и данные
+    /// пользователя не трогаются.
     fn cargo_clean(&mut self) {
-        self.run_cargo(&["clean"], "Очистка");
+        if !Self::cargo_available() {
+            self.push_status(
+                "cargo не найден в PATH — установите Rust (rustup/cargo) для очистки"
+                    .to_string(),
+            );
+            return;
+        }
+        if !self.is_cargo_project() {
+            self.push_status(
+                "В каталоге проекта нет Cargo.toml — очистка Cargo недоступна"
+                    .to_string(),
+            );
+            return;
+        }
+        // Самостоятельная очистка: сбрасываем цепочки (запуск артефакта
+        // после сборки не должен сработать после очистки).
+        self.reset_cargo_chains();
+        self.show_cargo_clean_confirm = true;
+    }
+
+    /// Собрать и запустить: сборка, затем запуск артефакта.
+    ///
+    /// После успешной сборки путь к артефакту берётся из сообщений
+    /// Cargo (не предполагается `target/debug/<имя>`), запуск — с
+    /// настраиваемыми аргументами и рабочей папкой из настроек.
+    fn cargo_build_and_run(&mut self) {
+        let args = self.cargo_build_args();
+        // Флаг ставится только если сборка реально началась — иначе
+        // он сработал бы на следующей случайной сборке.
+        if self.run_cargo(&args, "Сборка и запуск") {
+            self.pending_run_after_build = true;
+        }
+    }
+
+    /// Запустить собранный артефакт (после успешной сборки).
+    ///
+    /// Путь к артефакту — из сообщений Cargo. Аргументы и рабочая
+    /// папка — из настроек. Без shell: отдельные аргументы.
+    /// Перед запуском показывается конфигурация: профиль, корень
+    /// проекта, выбранная Cargo-цель и команда.
+    fn run_last_artifact(&mut self) {
+        let Some(artifact) = self.last_artifact.clone() else {
+            self.push_status("Сначала выполните сборку (Сборка → Собрать)".to_string());
+            return;
+        };
+        let args = crate::cargo_build::split_run_args(&self.cargo_run_args);
+        let cwd = if self.cargo_run_cwd.trim().is_empty() {
+            self.root.clone()
+        } else {
+            std::path::PathBuf::from(&self.cargo_run_cwd)
+        };
+        let display = format!(
+            "{} {}",
+            artifact.display(),
+            args.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(" ")
+        );
+        // Показать конфигурацию перед запуском.
+        self.push_status(format!(
+            "Запуск артефакта — профиль: {}, корень: {}, цель: {}, команда: {}",
+            self.build_profile,
+            self.root.display(),
+            crate::cargo_build::selection_label(&self.cargo_selection),
+            display
+        ));
+        let program = artifact.to_string_lossy().into_owned();
+        self.start_process(display, &program, &args, Some(cwd.as_path()));
+    }
+
+    /// Завершить сборку/очистку: сбросить флаг активности и, при
+    /// необходимости, запустить следующее действие (пересборка или
+    /// запуск артефакта).
+    fn finish_cargo_job(&mut self, exit_code: Option<i32>) {
+        self.cargo_build_active = false;
+        if exit_code != Some(0) {
+            self.pending_run_after_build = false;
+            self.pending_rebuild_after_clean = false;
+            return;
+        }
+        if self.pending_rebuild_after_clean {
+            self.pending_rebuild_after_clean = false;
+            let args = self.cargo_action_args(crate::cargo_build::CargoAction::Build);
+            self.run_cargo(&args, "Пересборка");
+            return;
+        }
+        if self.pending_run_after_build {
+            self.pending_run_after_build = false;
+            self.run_last_artifact();
+        }
     }
 
     /// Сохранить разобранные диагностики из вывода процесса.
@@ -1629,7 +1872,7 @@ impl RustStudioApp {
         self.diagnostics = crate::diagnostics::parse_diagnostics(output);
     }
 
-    /// Открыть файл диагностики и перейти к её строке.
+    /// Открыть файл диагностики и перейти к её строке и колонке.
     fn jump_to_diagnostic(&mut self, idx: usize) {
         let Some(diag) = self.diagnostics.get(idx).cloned() else {
             return;
@@ -1652,7 +1895,7 @@ impl RustStudioApp {
                 return;
             }
         }
-        self.jump_to_row(diag.line.saturating_sub(1));
+        self.jump_to_row(diag.line.saturating_sub(1), diag.column);
     }
 
     /// Запустить активный файл асинхронно (python3 для .py, прямой
@@ -1755,6 +1998,7 @@ impl RustStudioApp {
                     exit_code: None,
                     finished: false,
                     stopped: false,
+                    cargo_handled: false,
                 });
                 // Открываем нижнюю панель и переключаемся на вкладку
                 // «Вывод», чтобы пользователь сразу видел поступающий вывод.
@@ -1783,9 +2027,11 @@ impl RustStudioApp {
     /// накапливает в буфере и проверяет `try_wait` — при завершении
     /// процесса фиксирует код возврата.
     fn poll_runs(&mut self) {
+        // Опрос результата фонового определения Cargo-workspace.
+        self.poll_cargo_detect();
         // Завершённые cargo-запуски — это источник диагностик:
         // соберём их вывод, чтобы после цикла разобрать ошибки/предупреждения.
-        let mut cargo_outputs: Vec<String> = Vec::new();
+        let mut cargo_finished: Vec<(String, Option<i32>, String)> = Vec::new();
         for job in self.runs.iter_mut() {
             // Собираем всё, что пришло из воркер-потоков.
             loop {
@@ -1807,15 +2053,71 @@ impl RustStudioApp {
                     }
                 }
             }
-            // Если это cargo-запуск и он завершился — сохраняем вывод
-                    // для парсинга диагностик (без заимствования self).
-                    if job.finished && job.command_line.starts_with("cargo ") {
-                        cargo_outputs.push(job.output.text().to_string());
-                    }
+            // Если это cargo-запуск и он завершился — фиксируем вывод
+            // для парсинга диагностик (без заимствования self).
+            // Обрабатываем один раз (флаг cargo_handled), чтобы
+            // цепочки/артефакты не срабатывали каждый кадр.
+            if job.finished && !job.cargo_handled && job.command_line.starts_with("cargo ") {
+                job.cargo_handled = true;
+                cargo_finished.push((
+                    job.command_line.clone(),
+                    job.exit_code,
+                    job.output.text().to_string(),
+                ));
+            }
         }
-        // Разбираем диагностики вне цикла (нужен &mut self).
-        for out in &cargo_outputs {
-            self.store_diagnostics(out);
+        // Разбираем диагностики и завершаем cargo-действия вне цикла
+        // (нужен &mut self).
+        for (command, exit_code, out) in cargo_finished {
+            self.store_diagnostics(&out);
+            // Сборка: извлекаем путь к артефакту из сообщений Cargo.
+            if command.starts_with("cargo build") {
+                let artifacts = crate::cargo_build::parse_artifacts(&out);
+                if let Some(artifact) = crate::cargo_build::select_artifact(
+                    &artifacts,
+                    self.cargo_bin.as_deref().unwrap_or(""),
+                    &self.root,
+                ) {
+                    self.last_artifact = Some(artifact.clone());
+                    self.push_status(format!("Артефакт: {}", artifact.display()));
+                }
+            }
+            // Завершение сборки/очистки: сброс активности и цепочки
+            // (пересборка после очистки, запуск артефакта после сборки).
+            if command.starts_with("cargo ") {
+                self.finish_cargo_job(exit_code);
+            }
+        }
+    }
+
+    /// Опрос результата фонового определения Cargo-workspace.
+    fn poll_cargo_detect(&mut self) {
+        let Some(rx) = self.cargo_detect_rx.take() else {
+            return;
+        };
+        if let Ok(result) = rx.try_recv() {
+            match result {
+                Ok(ws) => {
+                    self.cargo_workspace = Some(ws.clone());
+                    self.cargo_detect_error = None;
+                    // Восстановить выбор цели из настроек (или workspace).
+                    self.cargo_selection = crate::cargo_build::selection_from(
+                        &self.cargo_package,
+                        &self.cargo_bin,
+                        self.cargo_lib,
+                        &ws,
+                    );
+                    self.push_status(format!(
+                        "Cargo-workspace: {} ({} пакетов)",
+                        ws.root.display(),
+                        ws.packages.len()
+                    ));
+                }
+                Err(e) => {
+                    self.cargo_detect_error = Some(e.clone());
+                    self.push_status(format!("Ошибка определения Cargo-workspace: {e}"));
+                }
+            }
         }
     }
 
@@ -2425,15 +2727,23 @@ impl RustStudioApp {
         }
     }
 
-    /// Переместить курсор на заданную строку и подправить прокрутку.
-    fn jump_to_row(&mut self, row: usize) {
+    /// Переместить курсор на заданную строку (и колонку) и подправить
+    /// прокрутку. Колонка 0 означает начало строки.
+    fn jump_to_row(&mut self, row: usize, col: usize) {
         let row = row.min(self.documents[self.active].line_count() - 1);
+        let col = col.min(
+            self.documents[self.active]
+                .rowcol(row)
+                .1
+                .max(1)
+                .saturating_sub(1),
+        );
         if let Some(doc) = self.active_doc_mut() {
-            let idx = doc.rowcol_to_index(row, 0);
+            let idx = doc.rowcol_to_index(row, col);
             editor::set_single_cursor(doc, idx);
         }
         self.editor_state.scroll_row = row;
-        self.editor_state.scroll_col = 0;
+        self.editor_state.scroll_col = col;
     }
 
     /// Панель вкладок открытых документов.
@@ -3038,9 +3348,16 @@ impl eframe::App for RustStudioApp {
 
                 // ---------------- Сборка ----------------
                 let _ = ui.menu_button("Сборка", |ui| {
-                    if ui.button("Сборка (Ctrl+Shift+B)").clicked() {
+                    if ui.button("Собрать (Ctrl+Shift+B)").clicked() {
                         self.cargo_build();
                     }
+                    if ui.button("Пересобрать").clicked() {
+                        self.cargo_rebuild();
+                    }
+                    if ui.button("Собрать и запустить").clicked() {
+                        self.cargo_build_and_run();
+                    }
+                    ui.separator();
                     if ui.button("Проверка (cargo check)").clicked() {
                         self.cargo_check();
                     }
@@ -3049,6 +3366,19 @@ impl eframe::App for RustStudioApp {
                     }
                     if ui.button("Запустить (cargo run)").clicked() {
                         self.cargo_run();
+                    }
+                    if ui.button("Запустить артефакт").clicked() {
+                        self.run_last_artifact();
+                    }
+                    ui.separator();
+                    if ui.button("Цели Cargo…").clicked() {
+                        self.show_cargo_target_dialog = true;
+                        if self.cargo_workspace.is_none() && self.cargo_detect_rx.is_none() {
+                            self.detect_cargo_workspace();
+                        }
+                    }
+                    if ui.button("Параметры запуска…").clicked() {
+                        self.show_run_settings_dialog = true;
                     }
                     ui.separator();
                     if ui.button("Очистить (cargo clean)").clicked() {
@@ -3288,7 +3618,8 @@ impl eframe::App for RustStudioApp {
                         self.push_status("Профиль сборки: Release".to_string());
                     }
                 });
-                resp.on_hover_text("Профиль сборки Cargo (Debug / Release)");
+                resp.response
+                    .on_hover_text("Профиль сборки Cargo (Debug / Release)");
                 let resp = ui.button("🔨 Сборка");
                 if resp.clicked() {
                     self.cargo_build();
@@ -3335,7 +3666,7 @@ impl eframe::App for RustStudioApp {
                 });
                 // Клик — переход к строке крошки.
                 if let Some(row) = jump_row {
-                    self.jump_to_row(row + 1);
+                    self.jump_to_row(row + 1, 0);
                 }
             }
             }
@@ -3806,7 +4137,7 @@ impl eframe::App for RustStudioApp {
                                         )
                                         .clicked()
                                     {
-                                        self.jump_to_row(s.row);
+                                        self.jump_to_row(s.row, 0);
                                     }
                                 }
                             });
@@ -4216,6 +4547,202 @@ impl eframe::App for RustStudioApp {
             self.show_profile_dialog = open;
         }
 
+        // ---- Диалог выбора Cargo-цели ----
+        if self.show_cargo_target_dialog {
+            let mut open = self.show_cargo_target_dialog;
+            // Решение о выборе цели собирается в локальную переменную и
+            // применяется после рендера (чтобы не держать borrow workspace
+            // при вызове set_cargo_selection).
+            let mut new_selection: Option<crate::cargo_build::CargoSelection> = None;
+            egui::Window::new("Цели Cargo")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    if let Some(err) = &self.cargo_detect_error {
+                        ui.label(
+                            egui::RichText::new(format!("Ошибка: {err}"))
+                                .small()
+                                .color(self.theme.error),
+                        );
+                        ui.separator();
+                        if ui.button("Повторить определение").clicked() {
+                            self.detect_cargo_workspace();
+                        }
+                        if ui.button("Закрыть").clicked() {
+                            open = false;
+                        }
+                        return;
+                    }
+                    let Some(ws) = self.cargo_workspace.as_ref() else {
+                        ui.label("Определение workspace…");
+                        return;
+                    };
+                    let header = format!(
+                        "Корень workspace: {} ({} пакетов)",
+                        ws.root.display(),
+                        ws.packages.len()
+                    );
+                    ui.label(egui::RichText::new(header).small());
+                    ui.separator();
+                    // Радио-выбор: workspace / пакет / бинарник / библиотека.
+                    if ui
+                        .selectable_label(
+                            self.cargo_selection == crate::cargo_build::CargoSelection::Workspace,
+                            "Весь workspace (--workspace)",
+                        )
+                        .clicked()
+                    {
+                        new_selection = Some(crate::cargo_build::CargoSelection::Workspace);
+                    }
+                    for pkg in &ws.packages {
+                        if ui
+                            .selectable_label(
+                                matches!(
+                                    &self.cargo_selection,
+                                    crate::cargo_build::CargoSelection::Package { package }
+                                    if package == &pkg.name
+                                ),
+                                format!("Пакет: {}", pkg.name),
+                            )
+                            .clicked()
+                        {
+                            new_selection = Some(
+                                crate::cargo_build::CargoSelection::Package {
+                                    package: pkg.name.clone(),
+                                },
+                            );
+                        }
+                        for t in &pkg.targets {
+                            let label = match t.kind {
+                                crate::cargo_build::TargetKind::Bin => {
+                                    format!("  бинарник: {}", t.name)
+                                }
+                                crate::cargo_build::TargetKind::Lib => {
+                                    format!("  библиотека: {}", t.name)
+                                }
+                                other => format!("  {}: {}", other_kind_label(other), t.name),
+                            };
+                            let selected = match &self.cargo_selection {
+                                crate::cargo_build::CargoSelection::Bin { package, name } => {
+                                    package == &pkg.name && name == &t.name
+                                             && t.kind == crate::cargo_build::TargetKind::Bin
+                                }
+                                crate::cargo_build::CargoSelection::Lib { package } => {
+                                    package == &pkg.name && t.kind == crate::cargo_build::TargetKind::Lib
+                                }
+                                _ => false,
+                            };
+                            if ui.selectable_label(selected, label).clicked() {
+                                if t.kind == crate::cargo_build::TargetKind::Bin {
+                                    new_selection = Some(crate::cargo_build::CargoSelection::Bin {
+                                        package: pkg.name.clone(),
+                                        name: t.name.clone(),
+                                    });
+                                } else if t.kind == crate::cargo_build::TargetKind::Lib {
+                                    new_selection = Some(crate::cargo_build::CargoSelection::Lib {
+                                        package: pkg.name.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Готово").clicked() {
+                            open = false;
+                        }
+                    });
+                });
+            if let Some(sel) = new_selection {
+                self.set_cargo_selection(sel);
+            }
+            self.show_cargo_target_dialog = open;
+        }
+
+        // ---- Диалог подтверждения очистки target/ ----
+        if self.show_cargo_clean_confirm {
+            let mut open = self.show_cargo_clean_confirm;
+            egui::Window::new("Очистка Cargo (cargo clean)")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let target = crate::cargo_build::target_dir(&self.root);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Будет очищен каталог: {}",
+                            target.display()
+                        ))
+                        .small(),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Удаляются только файлы сборки (target/). Исходники, проекты и пользовательские данные не трогаются."
+                                .to_string(),
+                        )
+                        .small()
+                        .color(self.theme.hint),
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Очистить").clicked() {
+                            let args = self
+                                .cargo_action_args(crate::cargo_build::CargoAction::Clean);
+                            self.show_cargo_clean_confirm = false;
+                            self.run_cargo(&args, "Очистка");
+                            open = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            self.pending_rebuild_after_clean = false;
+                            open = false;
+                        }
+                    });
+                });
+            self.show_cargo_clean_confirm = open;
+        }
+
+        // ---- Диалог параметров запуска артефакта ----
+        if self.show_run_settings_dialog {
+            let mut open = self.show_run_settings_dialog;
+            // Копии для возврата при «Отмена»: TextEdit редактирует
+            // поля напрямую, поэтому без копии Cancel оставит правки.
+            let run_args_draft = self.cargo_run_args.clone();
+            let run_cwd_draft = self.cargo_run_cwd.clone();
+            egui::Window::new("Параметры запуска артефакта")
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Сборка Cargo → запуск бинарника. Аргументы и рабочая папка применяются к артефакту, найденному в сообщениях Cargo."
+                                .to_string(),
+                        )
+                        .small(),
+                    );
+                    ui.label("Аргументы запуска (разделены пробелами, кавычки поддерживаются):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cargo_run_args)
+                            .desired_width(280.0),
+                    );
+                    ui.label("Рабочая папка (пусто — корень проекта):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cargo_run_cwd)
+                            .desired_width(280.0),
+                    );
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Сохранить").clicked() {
+                            self.persist_settings();
+                            self.push_status("Параметры запуска сохранены".to_string());
+                            open = false;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            // Возврат к значениям, которые были при открытии.
+                            self.cargo_run_args = run_args_draft.clone();
+                            self.cargo_run_cwd = run_cwd_draft.clone();
+                            open = false;
+                        }
+                    });
+                });
+            self.show_run_settings_dialog = open;
+        }
+
         // ---- Окно «Перейти к строке» (Ctrl+G) ----
         if self.show_goto {
             let mut open = self.show_goto;
@@ -4228,7 +4755,7 @@ impl eframe::App for RustStudioApp {
                         if ui.button("Перейти").clicked() {
                             if let Ok(n) = line_text.trim().parse::<usize>() {
                                 if self.documents.get(self.active).is_some() {
-                                    self.jump_to_row(n);
+                                    self.jump_to_row(n, 0);
                                 }
                             }
                             open = false;
@@ -4280,7 +4807,7 @@ impl eframe::App for RustStudioApp {
                         }
                         if ui.button("Перейти").clicked() {
                             if let Some(s) = symbols.get(sel) {
-                                self.jump_to_row(s.row);
+                                self.jump_to_row(s.row, 0);
                             }
                             open = false;
                         }
@@ -4303,7 +4830,7 @@ impl eframe::App for RustStudioApp {
                     let _ = nav;
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         if let Some(s) = symbols.get(sel) {
-                            self.jump_to_row(s.row);
+                            self.jump_to_row(s.row, 0);
                         }
                         open = false;
                     }
@@ -5109,7 +5636,7 @@ impl RustStudioApp {
             self.push_status(format!("Ошибка открытия: {e}"));
             return;
         }
-        self.jump_to_row(m.row);
+        self.jump_to_row(m.row, 0);
         if let Some(doc) = self.active_doc_mut() {
             let line_start = doc.rowcol_to_index(m.row, 0);
             let start = line_start + m.start;
@@ -7374,7 +7901,7 @@ impl RustStudioApp {
                     if let Err(e) = self.open_file(&path) {
                         self.push_status(format!("Ошибка открытия: {e}"));
                     } else {
-                        self.jump_to_row(bp.row);
+                        self.jump_to_row(bp.row, 0);
                         self.push_status("Переход к точке останова".to_string());
                     }
                 }

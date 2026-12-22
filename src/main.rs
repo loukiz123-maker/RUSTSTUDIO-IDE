@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod cargo_build;
 mod diagnostics;
 mod debugger;
 mod document;
