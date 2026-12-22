@@ -1763,3 +1763,137 @@ fn test_pdb_real_session() {
     assert!(vars.contains_key("a"), "ожидаем параметр a в локалях:\n{text}");
     std::fs::remove_file(&script).ok();
 }
+
+// ----------------------------------------------------------------------
+// Cargo-сборка: serde-миграция настроек и логика цели
+// ----------------------------------------------------------------------
+
+#[test]
+fn test_settings_serde_defaults_for_old_format() {
+    // Старый формат settings.json (без новых полей Cargo) должен
+    // читаться с дефолтами — миграция без потери данных.
+    let old = r#"{
+        "light_theme": false,
+        "font_size": 14.0,
+        "ui_scale": 1.0,
+        "word_wrap": false,
+        "recent_projects": ["/tmp/proj"],
+        "build_profile": "Release"
+    }"#;
+    let s: crate::app::Settings = serde_json::from_str(old).expect("старый формат должен читаться");
+    assert!(!s.light_theme);
+    assert_eq!(s.font_size, 14.0);
+    assert_eq!(s.build_profile, "Release");
+    assert_eq!(s.recent_projects, vec!["/tmp/proj".to_string()]);
+    // Новые поля — дефолты.
+    assert!(s.cargo_package.is_none());
+    assert!(s.cargo_bin.is_none());
+    assert!(!s.cargo_lib);
+    assert!(s.cargo_run_args.is_empty());
+    assert!(s.cargo_run_cwd.is_empty());
+}
+
+#[test]
+fn test_settings_serde_roundtrip() {
+    let mut s = crate::app::Settings::default();
+    s.build_profile = "Release".to_string();
+    s.cargo_package = Some("app".to_string());
+    s.cargo_bin = Some("app".to_string());
+    s.cargo_run_args = "--flag \"a b\"".to_string();
+    s.cargo_run_cwd = "/tmp/ws".to_string();
+    let json = serde_json::to_string(&s).expect("сериализация");
+    let back: crate::app::Settings = serde_json::from_str(&json).expect("десериализация");
+    assert_eq!(back.build_profile, "Release");
+    assert_eq!(back.cargo_package, Some("app".to_string()));
+    assert_eq!(back.cargo_bin, Some("app".to_string()));
+    assert_eq!(back.cargo_run_args, "--flag \"a b\"");
+    assert_eq!(back.cargo_run_cwd, "/tmp/ws");
+}
+
+#[test]
+fn test_settings_invalid_json_falls_back_to_default() {
+    let s: crate::app::Settings = serde_json::from_str("{ не json }").unwrap_or_default();
+    assert_eq!(s.build_profile, "Debug");
+}
+
+#[test]
+fn test_cargo_selection_valid_and_label() {
+    use crate::cargo_build::{
+        CargoSelection, CargoTarget, CargoWorkspace, CargoPackage, TargetKind, selection_label,
+        selection_valid,
+    };
+    let ws = CargoWorkspace {
+        root: std::path::PathBuf::from("/ws"),
+        packages: vec![CargoPackage {
+            name: "app".to_string(),
+            targets: vec![
+                CargoTarget {
+                    name: "app".to_string(),
+                    kind: TargetKind::Bin,
+                },
+                CargoTarget {
+                    name: "app".to_string(),
+                    kind: TargetKind::Lib,
+                },
+            ],
+        }],
+    };
+    assert!(selection_valid(&CargoSelection::Workspace, &ws));
+    assert!(selection_valid(
+        &CargoSelection::Bin {
+            package: "app".to_string(),
+            name: "app".to_string()
+        },
+        &ws
+    ));
+    assert!(!selection_valid(
+        &CargoSelection::Bin {
+            package: "app".to_string(),
+            name: "ghost".to_string()
+        },
+        &ws
+    ));
+    assert_eq!(
+        selection_label(&CargoSelection::Workspace),
+        "Весь workspace (--workspace)"
+    );
+}
+
+#[test]
+fn test_cargo_build_args_debug_release_workspace() {
+    use crate::cargo_build::{build_args, CargoAction, CargoSelection};
+    let debug = build_args(CargoAction::Build, "Debug", &CargoSelection::Workspace);
+    assert_eq!(debug, vec!["build", "--profile", "Debug", "--workspace"]);
+    let release = build_args(CargoAction::Build, "Release", &CargoSelection::Workspace);
+    assert_eq!(
+        release,
+        vec!["build", "--profile", "Release", "--workspace"]
+    );
+    // Check и Test — отдельные явные действия.
+    let check = build_args(CargoAction::Check, "Debug", &CargoSelection::Workspace);
+    assert_eq!(check, vec!["check", "--workspace"]);
+    let test = build_args(CargoAction::Test, "Debug", &CargoSelection::Workspace);
+    assert_eq!(test, vec!["test", "--profile", "Debug", "--workspace"]);
+}
+
+#[test]
+fn test_cargo_parse_artifacts_and_split_args() {
+    use crate::cargo_build::{parse_artifacts, split_run_args};
+    let out = r#"{"reason":"compiler-artifact","executable":"/ws/target/debug/app"}
+     Running `target/debug/app`"#;
+    let arts = parse_artifacts(out);
+    assert_eq!(arts.len(), 2);
+    let args = split_run_args("--flag \"a b\" c");
+    assert_eq!(args, vec!["--flag", "a b", "c"]);
+}
+
+#[test]
+fn test_cargo_diagnostics_jump_uses_column() {
+    // parse_diagnostics разбирает колонку; jump_to_diagnostic должен
+    // уметь переходить по file:line:col — проверяем разбор локации.
+    let out = "error[E0308]: mismatched types\n  --> src/main.rs:10:5\n";
+    let diags = crate::diagnostics::parse_diagnostics(out);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].line, 10);
+    assert_eq!(diags[0].column, 5);
+}
