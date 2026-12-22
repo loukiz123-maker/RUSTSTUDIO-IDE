@@ -901,7 +901,11 @@ mod tests {
         assert_eq!(ws.root, dir);
         assert_eq!(ws.packages.len(), 1);
         assert_eq!(ws.packages[0].name, "demo_crate");
-        let kinds: Vec<TargetKind> = ws.packages[0].targets.iter().map(|t| t.kind).collect();
+        let kinds: Vec<TargetKind> = ws.packages[0]
+            .targets
+            .iter()
+            .map(|t| t.kind.clone())
+            .collect();
         assert!(kinds.contains(&TargetKind::Bin), "ожидается bin-цель");
         assert!(kinds.contains(&TargetKind::Lib), "ожидается lib-цель");
         std::fs::remove_dir_all(&dir).ok();
