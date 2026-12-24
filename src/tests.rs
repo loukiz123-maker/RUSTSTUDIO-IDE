@@ -2028,3 +2028,43 @@ fn test_cargo_diagnostics_jump_uses_column() {
     assert_eq!(diags[0].line, 10);
     assert_eq!(diags[0].column, 5);
 }
+
+#[test]
+fn test_ensure_highlight_uses_syntect_for_known_extension() {
+    // Документ с известным расширением (Rust) должен получать
+    // подсветку через syntect — результат не пустой.
+    let mut doc = crate::document::Document::from_file("src/main.rs", "fn main() {}\n".to_string());
+    doc.ensure_highlight();
+    assert!(!doc.highlighted().is_empty());
+    assert!(doc.highlighted()[0].0.start == 0);
+}
+
+#[test]
+fn test_ensure_highlight_syntect_ranges_stay_within_text() {
+    let text = "fn main() {\n    let x = 1;\n}\n";
+    let mut doc = crate::document::Document::from_file("a/b/c.rs", text.to_string());
+    doc.ensure_highlight();
+    let len = text.len();
+    for (r, _) in doc.highlighted() {
+        assert!(r.end <= len, "range выходит за текст: {r:?}");
+        assert!(r.start <= r.end);
+    }
+}
+
+#[test]
+fn test_ensure_highlight_unknown_extension_empty() {
+    // Неизвестное расширение — syntect не находит грамматику,
+    // подсветка пустая (текст остаётся в базовом цвете).
+    let mut doc = crate::document::Document::from_file("file.unknownext", "fn main() {}\n".to_string());
+    doc.ensure_highlight();
+    assert!(doc.highlighted().is_empty());
+}
+
+#[test]
+fn test_ensure_highlight_without_path_falls_back_to_python() {
+    // Документ без пути (новый, несохранённый) — запасной вариант:
+    // токенизатор Python.
+    let mut doc = crate::document::Document::from_text("def foo():\n    return 1\n".to_string());
+    doc.ensure_highlight();
+    assert!(!doc.highlighted().is_empty());
+}
