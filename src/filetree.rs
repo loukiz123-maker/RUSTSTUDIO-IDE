@@ -241,16 +241,34 @@ impl FileTree {
     }
 
     /// Найти узел по пути.
+    ///
+    /// `path` — путь **относительно корня проекта** (его компоненты
+    /// сопоставляются с узлами дерева). Путь может указывать на каталог
+    /// или файл. Возвращается именно узел, соответствующий последнему
+    /// компоненту пути (а не его потомок). Файл допустим только как
+    /// последний компонент.
     pub fn find(&self, path: &Path) -> Option<&FileNode> {
+        let comps: Vec<String> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
         let mut current = &self.root_children;
-        for component in path.components() {
-            let name = component.as_os_str().to_string_lossy().to_string();
-            current = match current.get(&name)? {
-                FileNode::Directory { children, .. } => children,
-                FileNode::File { .. } => return None,
-            };
+        let mut node: Option<&FileNode> = None;
+        for (idx, name) in comps.iter().enumerate() {
+            let n = current.get(name)?;
+            node = Some(n);
+            match n {
+                FileNode::Directory { children, .. } => current = children,
+                FileNode::File { .. } => {
+                    // Файл — это лист: дальше по пути спускаться нельзя.
+                    if idx + 1 < comps.len() {
+                        return None;
+                    }
+                    return node;
+                }
+            }
         }
-        current.get("").or_else(|| current.values().next())
+        node
     }
 
     /// Переключить состояние развёртывания каталога.

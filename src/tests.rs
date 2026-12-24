@@ -1181,6 +1181,39 @@ fn test_expand_path_unwraps_dirs() {
 }
 
 #[test]
+fn test_find_node_by_path() {
+    let root = std::env::temp_dir().join("rs_find");
+    std::fs::create_dir_all(root.join("src").join("inner")).unwrap();
+    std::fs::write(root.join("src").join("inner").join("a.rs"), "").unwrap();
+    std::fs::write(root.join("top.py"), "").unwrap();
+
+    let tree = filetree::FileTree::build(&root);
+    // Файл — возвращается сам файл (не потомок и не None).
+    let f = tree.find(std::path::Path::new("top.py")).unwrap();
+    assert!(!f.is_dir());
+    assert_eq!(f.name(), "top.py");
+    // Каталог на корневом уровне.
+    let d = tree.find(std::path::Path::new("src")).unwrap();
+    assert!(d.is_dir());
+    assert_eq!(d.name(), "src");
+    // Вложенный каталог.
+    let inner = tree.find(std::path::Path::new("src/inner")).unwrap();
+    assert!(inner.is_dir());
+    assert_eq!(inner.name(), "inner");
+    // Вложенный файл.
+    let af = tree
+        .find(std::path::Path::new("src/inner/a.rs"))
+        .unwrap();
+    assert!(!af.is_dir());
+    assert_eq!(af.name(), "a.rs");
+    // Несуществующий путь.
+    assert!(tree.find(std::path::Path::new("nope")).is_none());
+    // Из файла нельзя спускаться дальше.
+    assert!(tree.find(std::path::Path::new("top.py/x")).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn test_visible_nodes_flat_order() {
     let root = std::env::temp_dir().join("rs_visible");
     std::fs::create_dir_all(root.join("src").join("inner")).unwrap();
