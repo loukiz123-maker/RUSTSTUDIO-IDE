@@ -63,6 +63,38 @@ fn test_completions_reflect_defined_symbols() {
     assert!(labels.iter().any(|l| *l == "MyClass"));
 }
 
+#[test]
+fn test_completions_filter_by_typed_prefix() {
+    // Введён префикс «pr» — автодополнение фильтруется по нему
+    // (раньше last_identifier всегда возвращал пустое, фильтра не было).
+    let completions = pyintel::completions_at("pr", 2);
+    let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
+    assert!(!completions.is_empty());
+    assert!(labels.iter().all(|l| l.to_lowercase().starts_with("pr")));
+    assert!(labels.iter().any(|l| *l == "print"));
+    assert!(!labels.iter().any(|l| *l == "len"));
+    assert!(!labels.iter().any(|l| *l == "def"));
+}
+
+#[test]
+fn test_completions_after_dot_show_all() {
+    // Курсор после точки — идентификатор не вводится, фильтрации нет.
+    let completions = pyintel::completions_at("obj.", 4);
+    assert!(completions.iter().any(|c| c.label == "len"));
+    assert!(completions.iter().any(|c| c.label == "def"));
+}
+
+#[test]
+fn test_completions_filter_after_dot_prefix() {
+    // «obj.pr» — фильтр по последнему идентификатору «pr».
+    let completions = pyintel::completions_at("obj.pr", 6);
+    let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
+    assert!(!completions.is_empty());
+    assert!(labels.iter().all(|l| l.to_lowercase().starts_with("pr")));
+    assert!(labels.iter().any(|l| *l == "print"));
+    assert!(!labels.iter().any(|l| *l == "len"));
+}
+
 // ----------------------------------------------------------------------
 // 2. Мультикурсоры
 // ----------------------------------------------------------------------

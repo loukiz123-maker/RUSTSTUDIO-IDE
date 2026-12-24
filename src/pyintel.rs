@@ -302,19 +302,32 @@ fn prefix_at(text: &str, pos: usize) -> String {
     text[..pos].to_string()
 }
 
-/// Последний идентификатор в строке.
+/// Последний идентификатор в строке (токен, который вводит пользователь
+/// перед позицией). Используется для фильтрации автодополнения.
+///
+/// Возвращает идентификатор (буквы, цифры, `_`), заканчивающийся в конце
+/// строки. Если строка заканчивается на точку (`obj.`), идентификатор не
+/// вводится — возвращается пустая строка (показываем всё). Для `obj.met`
+/// возвращается `met`.
 fn last_identifier(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
-    let mut end = chars.len();
-    while end > 0 && (chars[end - 1].is_alphanumeric() || chars[end - 1] == '_' || chars[end - 1] == '.') {
-        end -= 1;
+    let len = chars.len();
+    // Если курсор после точки (или строка из точек) — идентификатор не
+    // вводится, фильтрации не нужна.
+    let mut i = len;
+    while i > 0 && chars[i - 1] == '.' {
+        i -= 1;
     }
-    // Убираем ведущую точку (как отделитель).
-    let mut start = end;
-    while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
-        start -= 1;
+    if i < len {
+        return String::new();
     }
-    chars[start..end].iter().collect()
+    // Индекс одного за последним идентификаторным символом.
+    let id_end = len;
+    let mut j = len;
+    while j > 0 && (chars[j - 1].is_alphanumeric() || chars[j - 1] == '_') {
+        j -= 1;
+    }
+    chars[j..id_end].iter().collect()
 }
 
 /// Получить цвет для range подсветки (для UI). Возвращает None, если
