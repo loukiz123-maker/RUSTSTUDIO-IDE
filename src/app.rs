@@ -6756,6 +6756,10 @@ impl RustStudioApp {
         // после всех использования `out`).
         let mut cursor_adjust: Option<(egui::text::CCursorRange, egui::Id)> = None;
         if out.response.changed() {
+            // Снимок до изменения: undo/redo управляется на уровне Document
+            // (внутренний undo'ер egui очищается каждый кадр). Без этого
+            // ввод текста в редакторе не попадал в стек undo.
+            doc.push_undo();
             // Авто-отступ по Enter: добавляем отступ предыдущей строки
             // и сдвигаем курсор egui за него.
             if self.auto_indent && text.ends_with('\n') {
