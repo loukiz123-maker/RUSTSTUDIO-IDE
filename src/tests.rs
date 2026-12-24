@@ -610,7 +610,9 @@ fn test_symbols_no_false_assign_from_comparison() {
     let text = "if x == 1:\n    pass\na != b\nc <= d\ne >= f".to_string();
     let syms = pyintel::symbols(&text);
     let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
-    assert!(names.iter().all(|n| !matches!(n, "x" | "a" | "b" | "c" | "d" | "e" | "f")));
+    for forbidden in ["x", "a", "b", "c", "d", "e", "f"] {
+        assert!(!names.contains(&forbidden), "фиктивный символ: {forbidden}");
+    }
     // Реальное присваивание всё равно находится.
     let text2 = "y = 2".to_string();
     let syms2 = pyintel::symbols(&text2);
