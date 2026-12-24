@@ -258,6 +258,15 @@ fn first_token(s: &str) -> String {
     s[..end].trim().to_string()
 }
 
+/// Проверить: является ли символ `=` на позиции `i` настоящим оператором
+/// присваивания, а не частью сравнения (`==`, `!=`, `<=`, `>=`).
+fn is_assignment_eq(s: &str, i: usize) -> bool {
+    let bytes = s.as_bytes();
+    let prev_ok = i == 0 || !matches!(bytes[i - 1], b'!' | b'<' | b'>' | b'=');
+    let next_ok = i + 1 >= bytes.len() || bytes[i + 1] != b'=';
+    prev_ok && next_ok
+}
+
 /// Список символов (функции, классы, присваивания) в тексте.
 pub fn symbols(text: &str) -> Vec<Symbol> {
     let lines: Vec<&str> = text.split('\n').collect();
@@ -277,7 +286,8 @@ pub fn symbols(text: &str) -> Vec<Symbol> {
         }
         // Простые присваивания уровня модуля.
         if !trimmed.starts_with("def ") && !trimmed.starts_with("class ") {
-            if let Some(eq) = trimmed.find('=') {
+            // Ищем настоящий оператор присваивания — не часть ==, !=, <=, >=.
+            if let Some(eq) = trimmed.find('=').filter(|&i| is_assignment_eq(trimmed, i)) {
                 let left = &trimmed[..eq];
                 let left = left.trim_end();
                 if !left.is_empty() && !left.starts_with('#') {

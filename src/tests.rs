@@ -604,6 +604,21 @@ fn test_symbols_list() {
 }
 
 #[test]
+fn test_symbols_no_false_assign_from_comparison() {
+    // Операторы сравнения (==, !=, <=, >=) не должны создавать фиктивные
+    // символы-присваивания.
+    let text = "if x == 1:\n    pass\na != b\nc <= d\ne >= f".to_string();
+    let syms = pyintel::symbols(&text);
+    let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+    assert!(names.iter().all(|n| !matches!(n, "x" | "a" | "b" | "c" | "d" | "e" | "f")));
+    // Реальное присваивание всё равно находится.
+    let text2 = "y = 2".to_string();
+    let syms2 = pyintel::symbols(&text2);
+    let names2: Vec<&str> = syms2.iter().map(|s| s.name.as_str()).collect();
+    assert!(names2.contains(&"y"));
+}
+
+#[test]
 fn test_next_prev_match() {
     let doc = Document::from_text("abc abc abc".to_string());
     let next = editor::next_match(&doc, "abc", 0).unwrap();
