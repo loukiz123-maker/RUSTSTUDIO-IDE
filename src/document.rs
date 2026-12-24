@@ -296,9 +296,22 @@ impl Document {
         line_at(&self.text, row)
     }
 
-    /// Пересчитать подсветку (зовёт [`crate::syntax`]).
+    /// Пересчитать подсветку (зовёт [`crate::syntax`] или syntect).
+    ///
+    /// Если документ привязан к файлу с известным расширением — используется
+    /// мультиязычная подсветка на syntect ([`crate::syntect_hl`]). Для
+    /// несохранённого документа или неизвестного расширения — токенизатор
+    /// Python ([`crate::syntax`]) как запасной вариант.
     pub fn ensure_highlight(&mut self) {
-        let ranges = crate::syntax::highlight(&self.text);
+        let ext = self
+            .path()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_string());
+        let ranges = match ext {
+            Some(e) => crate::syntect_hl::highlight_syntect(&self.text, &e),
+            None => crate::syntax::highlight(&self.text),
+        };
         self.highlighted = ranges;
     }
 

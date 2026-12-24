@@ -19,6 +19,7 @@ mod panels;
 mod pdb;
 mod pyintel;
 mod syntax;
+mod syntect_hl;
 mod theme;
 mod terminal;
 
