@@ -6039,38 +6039,9 @@ impl RustStudioApp {
         self.refresh_git_status();
     }
 
-    /// Обновить Git-статус файлов (через `git status --porcelain`).
+    /// Обновить Git-статус файлов (через gix, чистый Rust).
     fn refresh_git_status(&mut self) {
-        let mut map = std::collections::HashMap::new();
-        // Проверяем, что корень — каталог Git.
-        if !self.root.join(".git").exists() {
-            self.git_status = map;
-            return;
-        }
-        let output = std::process::Command::new("git")
-            .arg("status")
-            .arg("--porcelain")
-            .current_dir(&self.root)
-            .output();
-        if let Ok(out) = output {
-            if out.status.success() {
-                if let Ok(text) = std::str::from_utf8(&out.stdout) {
-                    for line in text.lines() {
-                        if line.len() < 4 {
-                            continue;
-                        }
-                        let status = line[0..2].trim().to_string();
-                        let path = line[3..].trim();
-                        // Относительный путь к корню.
-                        let rel = std::path::Path::new(path)
-                            .strip_prefix(".")
-                            .unwrap_or(std::path::Path::new(path));
-                        map.insert(self.root.join(rel), status);
-                    }
-                }
-            }
-        }
-        self.git_status = map;
+        self.git_status = git_status::status_map(&self.root);
     }
 
     /// Начать создание файла (окно ввода пути).

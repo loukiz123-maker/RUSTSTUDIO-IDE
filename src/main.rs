@@ -15,6 +15,7 @@ mod debugger;
 mod document;
 mod editor;
 mod filetree;
+mod git_status;
 mod panels;
 mod pdb;
 mod pyintel;
