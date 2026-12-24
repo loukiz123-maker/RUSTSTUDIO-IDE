@@ -19,7 +19,8 @@ use crate::terminal::Terminal;
 
 #[test]
 fn test_completions_contain_keywords_and_builtins() {
-    let completions = pyintel::completions_at("x = 1", 5);
+    // Без ввода префикса — полный базовый набор (ключевые + builtins).
+    let completions = pyintel::completions_at("", 0);
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
     assert!(labels.iter().any(|l| *l == "def"));
     assert!(labels.iter().any(|l| *l == "len"));
@@ -57,7 +58,9 @@ fn test_filter_completions_by_query() {
 #[test]
 fn test_completions_reflect_defined_symbols() {
     let text = "def my_function():\n    pass\n\nclass MyClass:\n    pass".to_string();
-    let completions = pyintel::completions_at(&text, text.len());
+    // Курсор в начале — префикс пуст, фильтрации нет; символы из текста
+    // должны входить в набор автодополнения.
+    let completions = pyintel::completions_at(&text, 0);
     let labels: Vec<&str> = completions.iter().map(|c| c.label.as_str()).collect();
     assert!(labels.iter().any(|l| *l == "my_function"));
     assert!(labels.iter().any(|l| *l == "MyClass"));
