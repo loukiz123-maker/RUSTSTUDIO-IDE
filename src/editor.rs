@@ -119,30 +119,79 @@ pub fn remove_cursor_at(doc: &mut Document, pos: usize) {
     }
 }
 
+/// Привести byte-offset к границе символа (внутри строки).
+fn clamp_byte(text: &str, mut off: usize) -> usize {
+    if off > text.len() {
+        off = text.len();
+    }
+    while off > 0 && !text.is_char_boundary(off) {
+        off -= 1;
+    }
+    off
+}
+
+/// Проверить: совпадает ли подстрока, начиная с символа `s`, с запросом
+/// `q` (lowercase-символы), не зависящая от регистра.
+///
+/// Совпадение лежит на границах символов исходного текста: каждый символ
+/// сворачивается через `to_lowercase` и должен дать один lowercase-символ
+/// запроса. Совпадение не пытается сопоставить символ, сворачивающийся
+/// в несколько символов (например, `İ`), с одним символом запроса.
+fn match_ci(chars: &[char], s: usize, q: &[char]) -> bool {
+    if s + q.len() > chars.len() {
+        return false;
+    }
+    for k in 0..q.len() {
+        let lower: Vec<char> = chars[s + k].to_lowercase().collect();
+        if lower.len() != 1 || lower[0] != q[k] {
+            return false;
+        }
+    }
+    true
+}
+
 /// Перейти к следующему совпадению (F3).
-/// Возвращает byte-offset совпадения или None.
+/// Возвращает byte-offset совпадения в исходном тексте или None.
+///
+/// Поиск не зависит от регистра и UTF-8-безопасен: офсет возврата —
+/// byte-offset в `text`. Не использует `str::to_lowercase` для смещения,
+/// поскольку она может менять длину строки для некоторых символов
+/// Unicode (например, `İ`), и тогда офсет совпадения не соответствовал
+/// бы исходному тексту.
 pub fn next_match(doc: &Document, query: &str, from: usize) -> Option<usize> {
     if query.is_empty() {
         return None;
     }
     let text = doc.text();
-    let lower = text.to_lowercase();
-    let q = query.to_lowercase();
-    let idx = lower[from.min(lower.len())..].find(&q)?;
-    Some(from.min(lower.len()) + idx)
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let chars: Vec<char> = text.chars().collect();
+    let byte_of: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    let start_char = text[..clamp_byte(text, from.min(text.len()))].chars().count();
+    for s in start_char..chars.len() {
+        if match_ci(&chars, s, &q) {
+            return Some(byte_of[s]);
+        }
+    }
+    None
 }
 
 /// Перейти к предыдущему совпадению (Shift+F3).
+/// Возвращает byte-offset совпадения в исходном тексте или None.
 pub fn prev_match(doc: &Document, query: &str, from: usize) -> Option<usize> {
     if query.is_empty() {
         return None;
     }
     let text = doc.text();
-    let lower = text.to_lowercase();
-    let q = query.to_lowercase();
-    let upto = from.min(lower.len());
-    let idx = lower[..upto].rfind(&q)?;
-    Some(idx)
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let chars: Vec<char> = text.chars().collect();
+    let byte_of: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    let start_char = text[..clamp_byte(text, from.min(text.len()))].chars().count();
+    for s in (0..start_char).rev() {
+        if match_ci(&chars, s, &q) {
+            return Some(byte_of[s]);
+        }
+    }
+    None
 }
 
 /// Вычислить блоки свопа в терминах byte-offset'ов для документа.

@@ -580,6 +580,26 @@ fn test_next_prev_match() {
 }
 
 #[test]
+fn test_next_prev_match_unicode_offset() {
+    // 'İ' (U+0130) при to_lowercase сворачивается в два символа, поэтому
+    // длина строки в байтах меняется. Офсет совпадения должен быть
+    // byte-offset в исходном тексте, а не в строке после to_lowercase.
+    let doc = Document::from_text("İabc".to_string());
+    // "abc" начинается после 'İ' (2 байта), не на offset 3.
+    let next = editor::next_match(&doc, "abc", 0).unwrap();
+    assert_eq!(next, 2);
+
+    // Поиск независим от регистра, офсеты сохраняются.
+    let doc2 = Document::from_text("Abcİabc".to_string());
+    // "Abc" совпадает с "abc" — начало в byte 0.
+    assert_eq!(editor::next_match(&doc2, "abc", 0).unwrap(), 0);
+    // Следующее совпадение — второй "abc" (после 'Abcİ' = 5 байт).
+    assert_eq!(editor::next_match(&doc2, "abc", 1).unwrap(), 5);
+    // Предыдущее до конца — последнее совпадение, начало в byte 5.
+    assert_eq!(editor::prev_match(&doc2, "abc", 9).unwrap(), 5);
+}
+
+#[test]
 fn test_undo_redo_insert() {
     let mut doc = Document::from_text("hello".to_string());
     assert!(!doc.can_undo());
