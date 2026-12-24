@@ -713,8 +713,8 @@ mod tests {
             &ws,
         );
         assert_eq!(sel, CargoSelection::Workspace);
-        // Библиотека у пакета без lib — workspace.
-        let sel = selection_from(&Some("core".to_string()), &None, true, &ws);
+        // Библиотека у несуществующего пакета — workspace (не угадываем).
+        let sel = selection_from(&Some("ghost".to_string()), &None, true, &ws);
         assert_eq!(sel, CargoSelection::Workspace);
     }
 
