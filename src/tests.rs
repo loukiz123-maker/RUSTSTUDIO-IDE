@@ -479,6 +479,32 @@ fn test_document_rowcol_roundtrip() {
 }
 
 #[test]
+fn test_char_to_byte_utf8() {
+    // ASCII: char-index == byte-offset.
+    let doc = Document::from_text("hello".to_string());
+    assert_eq!(doc.char_to_byte(0), 0);
+    assert_eq!(doc.char_to_byte(2), 2);
+    assert_eq!(doc.char_to_byte(5), 5);
+    // За пределами — длина текста.
+    assert_eq!(doc.char_to_byte(6), 5);
+
+    // Многобайтовый Unicode: «привет» — каждый символ 2 байта.
+    let doc2 = Document::from_text("привет".to_string());
+    assert_eq!(doc2.char_to_byte(0), 0);
+    assert_eq!(doc2.char_to_byte(1), 2);
+    assert_eq!(doc2.char_to_byte(2), 4);
+    assert_eq!(doc2.char_to_byte(6), 12);
+    assert_eq!(doc2.char_to_byte(7), 12);
+
+    // Смешанный текст: a(0), б(1..2), c(3).
+    let doc3 = Document::from_text("aбc".to_string());
+    assert_eq!(doc3.char_to_byte(0), 0);
+    assert_eq!(doc3.char_to_byte(1), 1);
+    assert_eq!(doc3.char_to_byte(2), 3);
+    assert_eq!(doc3.char_to_byte(3), 4);
+}
+
+#[test]
 fn test_document_insert_delete_utf8() {
     let mut doc = Document::from_text("привет мир".to_string());
     let pos = doc.text().find(' ').unwrap();
