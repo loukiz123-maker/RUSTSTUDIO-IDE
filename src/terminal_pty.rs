@@ -636,9 +636,9 @@ mod tests {
     #[test]
     fn erase_to_end_of_line() {
         let mut sc = Screen::new(80);
-        // "keepit", курсор 6 → 3 влево (кол 3), очистка до конца → "keep".
-        feed(&mut sc, "keepit\x1b[3D\x1b[K\n");
-        assert_eq!(sc.flush(), "keep");
+        // "hello world", курсор 11 → 5 влево (кол 5), очистка до конца → "hello".
+        feed(&mut sc, "hello world\x1b[5D\x1b[K\n");
+        assert_eq!(sc.flush(), "hello");
     }
 
     #[test]

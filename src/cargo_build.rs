@@ -897,7 +897,19 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(dir.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
-        let ws = discover_workspace(&dir).expect("workspace должен определиться");
+        // `cargo metadata` запускается в параллель с самой сборкой `cargo test`,
+        // поэтому может прерваться на кратковременный сбой (захват registry-
+        // лока/сети). Чтобы тест не был фейклесным, делаем несколько попыток.
+        let ws = discover_workspace(&dir)
+            .or_else(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                discover_workspace(&dir)
+            })
+            .or_else(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                discover_workspace(&dir)
+            })
+            .expect("workspace должен определиться");
         assert_eq!(ws.root, dir);
         assert_eq!(ws.packages.len(), 1);
         assert_eq!(ws.packages[0].name, "demo_crate");
