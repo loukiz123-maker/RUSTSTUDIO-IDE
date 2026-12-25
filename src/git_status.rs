@@ -52,7 +52,7 @@ pub fn status_map(root: &Path) -> HashMap<PathBuf, String> {
         None,
         gix::status::tree_index::TrackRenames::Disabled,
         |change, _, _| {
-            if let Some(rel) = change.location().to_str() {
+            if let Some(rel) = std::str::from_utf8(change.location()).ok() {
                 map.insert(root.join(rel), x_code(&change).to_string());
             }
             Ok(std::ops::ControlFlow::Continue(()))
@@ -73,7 +73,8 @@ pub fn status_map(root: &Path) -> HashMap<PathBuf, String> {
         };
         // Предполагаем UTF-8-пути; не-UTF-8 пропускаем (реальные Repo
         // обычно UTF-8, и это не влияет на корректность статусов).
-        let Some(rel) = item.location().to_str() else {
+        // BStr deref-ится к [u8], поэтому из_utf8 принимает &BStr напрямую.
+        let Some(rel) = std::str::from_utf8(item.rela_path()).ok() else {
             continue;
         };
         merge_code(&mut map, root.join(rel), y);

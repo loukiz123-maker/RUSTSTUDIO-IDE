@@ -18,6 +18,7 @@ use crate::debugger::{DebugState, Debugger};
 use crate::document::Document;
 use crate::editor::{self, EditorState};
 use crate::filetree::{filter_files_by_name, FileTree};
+use crate::git_status;
 use crate::panels::SearchPanel;
 use crate::pyintel;
 use crate::terminal::Terminal;
