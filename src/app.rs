@@ -2203,12 +2203,12 @@ impl RustStudioApp {
                 self.spawn_pty();
             }
             self.pty_transcript = crate::terminal::OutputBuffer::new();
-            self.push_status("Терминал: режим shell (PTY) включён");
+            self.push_status("Терминал: режим shell (PTY) включён".to_string());
         } else {
             if let Some(pty) = self.pty.take() {
                 pty.kill();
             }
-            self.push_status("Терминал: режим команд");
+            self.push_status("Терминал: режим команд".to_string());
         }
     }
 
