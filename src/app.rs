@@ -303,6 +303,28 @@ pub struct RustStudioApp {
     /// Ориентация сплита: true — вертикальный (панели сверху/снизу),
     /// false — горизонтальный (панели слева/справа, по умолчанию).
     split_vertical: bool,
+    /// Токен-runtime для языковых серверов LSP (этап 2 roadmap).
+    lsp_rt: tokio::runtime::Runtime,
+    /// Запущенные языковые серверы (по типу: rust-analyzer / pyright).
+    /// Критикенное состояние — задачи, spawn'нутые на `lsp_rt`,
+    /// обращаются к нему через mutex (операции с map быстрые,
+    /// поэтому подходит std Mutex).
+    lsp_servers: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<crate::lsp::ServerKind, std::sync::Arc<crate::lsp::LanguageServer>>,
+        >,
+    >,
+    /// Получить результат асинхронного запроса автодополнения.
+    lsp_completion_rx:
+        Option<std::sync::mpsc::Receiver<Result<Vec<crate::lsp::CompletionItem>, String>>>,
+    /// Последние автодополнения от LSP-сервера (для всплывающего окна).
+    lsp_completion: Option<Vec<crate::lsp::CompletionItem>>,
+    /// Запрос автодополнения ожидает ответа сервера.
+    lsp_completion_pending: bool,
+    /// Диагностики от языковых серверов (для статус-бара/панели проблем).
+    lsp_diagnostics: Vec<crate::lsp::LspDiagnostic>,
+    /// Последняя ошибка/состояние сервера (для статус-бара).
+    lsp_status_msg: Option<String>,
 }
 
 /// Вкладка нижней панели: встроенная панель команд, панель вывода
@@ -779,6 +801,20 @@ impl RustStudioApp {
             split_editor_state: EditorState::default(),
             split_ratio: settings.split_ratio,
             split_vertical: settings.split_vertical,
+            // LSP-этап: runtime для языковых серверов. Создаётся один раз
+            // при старте приложения; серверы запускаются в нём лениво.
+            lsp_rt: tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("не удалось создать runtime языковых серверов"),
+            lsp_servers: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            lsp_completion_rx: None,
+            lsp_completion: None,
+            lsp_completion_pending: false,
+            lsp_diagnostics: Vec::new(),
+            lsp_status_msg: None,
         };
         // Открыть переданные файлы.
         for file in files {
@@ -1197,6 +1233,9 @@ impl RustStudioApp {
             self.documents.push(doc);
         }
         self.editor_state = editor::editor_state_for(&self.documents[self.active]);
+        // LSP: уведомить языковой сервер об открытии документа
+        // (этап 2 roadmap — rust-analyzer для .rs, pyright для .py).
+        self.lsp_notify_open(path);
         // История навигации: путь текущей вкладки вписывается в историю,
         // позиция в истории ставится на неё (дубликаты убираются).
         if let Some(pos) = self.nav_history.iter().position(|p| p == path) {
@@ -2598,7 +2637,16 @@ impl RustStudioApp {
     }
 
     /// Запустить автодополнение в активном документе.
+    ///
+    /// Для языков с LSP-сервером (Rust, Python) запрос отправляется
+    /// в языковой сервер; результат приходит асинхронно
+    /// (см. `lsp_poll_completion`). Для остальных языков —
+    /// встроенный токенизатор (pyintel).
     fn run_completion(&mut self) {
+        // LSP-сервер для активного документа.
+        if self.lsp_request_completion() {
+            return;
+        }
         if let Some(doc) = self.active_doc() {
             let pos = doc
                 .selections()
@@ -2619,16 +2667,192 @@ impl RustStudioApp {
             return;
         }
         let idx = self.completion_selected;
+        // Если комплектационные данные пришли от LSP-сервера —
+        // используем их; иначе — встроенный токенизатор (pyintel).
+        // Захват items завершается до мутационного захвата doc.
+        let lsp_items = self.lsp_completion.take();
         let Some(doc) = self.active_doc_mut() else {
             return;
         };
         let pos = doc.selections().first().map(|s| s.start()).unwrap_or(0);
+        if let Some(items) = lsp_items {
+            if let Some(c) = items.get(idx) {
+                doc.insert_text(pos, &c.label);
+                doc.ensure_highlight();
+            }
+            self.completion_open = false;
+            return;
+        }
         let comps = pyintel::completions_at(doc.text(), pos);
         if let Some(c) = comps.get(idx) {
             doc.insert_text(pos, &c.label);
             doc.ensure_highlight();
         }
         self.completion_open = false;
+    }
+
+    /// Получить (создав при необходимости) языковой сервер для вида.
+    fn lsp_server(&self, kind: crate::lsp::ServerKind) -> std::sync::Arc<crate::lsp::LanguageServer> {
+        let mut map = self
+            .lsp_servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(kind)
+            .or_insert_with(|| crate::lsp::LanguageServer::new(kind))
+            .clone()
+    }
+
+    /// Уведомить языковой сервер об открытии документа (`didOpen`).
+    fn lsp_notify_open(&self, path: &std::path::Path) {
+        let Some(kind) = crate::lsp::server_kind_for_path(path) else {
+            return;
+        };
+        let server = self.lsp_server(kind);
+        let uri = crate::lsp::path_to_uri(path);
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let lang_id = kind.language_id();
+        self.lsp_rt.spawn(async move {
+            let _ = server.start().await;
+            if let Err(e) = server.did_open(&uri, lang_id, &text).await {
+                // Ошибки синхронизации не критичны — сервер просто
+                // не получит событие; состояние отразится в статусе.
+                let _ = e;
+            }
+        });
+    }
+
+    /// Уведомить языковой сервер об изменении документа (`didChange`).
+    ///
+    /// Вызывается после каждого изменения текста в редакторе.
+    /// Использует клонированные Arc/Handle — не требует заимствования
+    /// `self` (позволяет вызывать из блока, где активен мутационный
+    /// захват `doc`).
+    fn lsp_notify_change(&self, path: &std::path::Path, text: &str) {
+        lsp_spawn_change(&self.lsp_servers, self.lsp_rt.handle(), path, text);
+    }
+
+    /// Уведомить языковой сервер об закрытии документа (`didClose`).
+    fn lsp_notify_close(&self, path: &std::path::Path) {
+        let Some(kind) = crate::lsp::server_kind_for_path(path) else {
+            return;
+        };
+        let servers = self.lsp_servers.clone();
+        let uri = crate::lsp::path_to_uri(path);
+        self.lsp_rt.spawn(async move {
+            let server = {
+                let mut map = servers.lock().unwrap_or_else(|e| e.into_inner());
+                map.entry(kind)
+                    .or_insert_with(|| crate::lsp::LanguageServer::new(kind))
+                    .clone()
+            };
+            let _ = server.did_close(&uri).await;
+        });
+    }
+
+    /// Запросить автодополнение от языкового сервера для активного
+    /// документа (если язык поддерживается LSP).
+    ///
+    /// Результат приходит асинхронно в `lsp_completion_rx` и
+    /// обрабатывается в `lsp_poll_completion`.
+    fn lsp_request_completion(&mut self) -> bool {
+        // Сначала собрать данные из документа (заимствование завершается
+        // до мутаций self), чтобы избежать конфликта заимствований.
+        let Some(doc) = self.active_doc() else {
+            return false;
+        };
+        let Some(path) = doc.path() else {
+            return false;
+        };
+        let Some(kind) = crate::lsp::server_kind_for_path(path) else {
+            return false;
+        };
+        let uri = crate::lsp::path_to_uri(path);
+        let pos = doc
+            .selections()
+            .first()
+            .map(|s| s.start())
+            .unwrap_or(0);
+        let (line, character) = doc.char_index_to_rowcol_pub(pos);
+        drop(doc);
+        let server = self.lsp_server(kind);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.lsp_completion_rx = Some(rx);
+        self.lsp_completion_pending = true;
+        self.lsp_completion = None;
+        self.lsp_rt.spawn(async move {
+            let result = server.completion(&uri, line as u32, character as u32).await;
+            let _ = tx.send(result);
+        });
+        true
+    }
+
+    /// Обработать пришедший результат автодополнения от LSP-сервера.
+    fn lsp_poll_completion(&mut self) {
+        if !self.lsp_completion_pending {
+            return;
+        }
+        let Some(rx) = self.lsp_completion_rx.take() else {
+            self.lsp_completion_pending = false;
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(items)) => {
+                self.lsp_completion = Some(items);
+                if self.lsp_completion.as_ref().map_or(false, |i| !i.is_empty()) {
+                    self.completion_open = true;
+                    self.completion_selected = 0;
+                } else {
+                    self.lsp_completion = None;
+                    // Пусто — оставляем встроенное автодополнение.
+                }
+            }
+            Ok(Err(e)) => {
+                self.lsp_completion = None;
+                self.lsp_status_msg = Some(format!("LSP: {e}"));
+            }
+            Err(_) => {
+                // Пока нет результата — остаётся в ожидании.
+                self.lsp_completion_rx = Some(rx);
+            }
+        }
+    }
+
+    /// Обновить диагностики и статус языкового сервера активного документа.
+    fn lsp_poll_status(&mut self) {
+        let Some(doc) = self.active_doc() else {
+            return;
+        };
+        let Some(path) = doc.path() else {
+            return;
+        };
+        let Some(kind) = crate::lsp::server_kind_for_path(path) else {
+            return;
+        };
+        let server = self.lsp_server(kind);
+        // Блокируем runtime на короткое время — только для опроса
+        // состояния и диагностик (быстрые операции).
+        let result: (crate::lsp::LspStatus, Vec<crate::lsp::LspDiagnostic>) = self
+            .lsp_rt
+            .block_on(async {
+                let status = server.status().await;
+                let diags = server.take_diagnostics().await;
+                (status, diags)
+            });
+        match result.0 {
+            crate::lsp::LspStatus::Ready => {
+                self.lsp_status_msg = Some(format!("LSP: {} готов", kind.label()));
+            }
+            crate::lsp::LspStatus::Starting => {
+                self.lsp_status_msg = Some(format!("LSP: {} запуск…", kind.label()));
+            }
+            crate::lsp::LspStatus::Error(e) => {
+                self.lsp_status_msg = Some(format!("LSP: {} ошибка: {e}", kind.label()));
+            }
+            crate::lsp::LspStatus::Idle => {}
+        }
+        if !result.1.is_empty() {
+            self.lsp_diagnostics = result.1;
+        }
     }
 
     /// Имя вкладки для документа (без пути).
@@ -2677,6 +2901,13 @@ impl RustStudioApp {
     fn close_document(&mut self, idx: usize) {
         if self.documents.len() <= 1 {
             return;
+        }
+        // LSP: уведомить сервер об закрытии документа (до удаления
+        // из списка — чтобы получить путь).
+        if let Some(doc) = self.documents.get(idx) {
+            if let Some(path) = doc.path() {
+                self.lsp_notify_close(path);
+            }
         }
         self.documents.remove(idx);
         if self.active >= self.documents.len() {
@@ -3046,6 +3277,9 @@ impl eframe::App for RustStudioApp {
         self.poll_runs();
         // Собираем вывод сессии отладки и фиксируем приостановку pdb.
         self.poll_debug();
+        // LSP: обработать результат автодополнения и статус сервера.
+        self.lsp_poll_completion();
+        self.lsp_poll_status();
         // Автосохранение (периодическое).
         self.tick_autosave();
 
@@ -4903,7 +5137,19 @@ impl eframe::App for RustStudioApp {
                     egui::ScrollArea::vertical()
                         .max_height(200.0)
                         .show(ui, |ui| {
-                            if let Some(doc) = self.active_doc() {
+                            // LSP-сервер присылает свои items — они
+                            // приоритетнее встроенного токенизатора.
+                            if let Some(items) = &self.lsp_completion {
+                                for (i, c) in items.iter().enumerate() {
+                                    let label = match &c.detail {
+                                        Some(d) => format!("{} — {d}", c.label),
+                                        None => c.label.clone(),
+                                    };
+                                    if ui.selectable_label(i == sel, label).clicked() {
+                                        sel = i;
+                                    }
+                                }
+                            } else if let Some(doc) = self.active_doc() {
                                 let pos = doc
                                     .selections()
                                     .first()
@@ -5089,6 +5335,24 @@ impl eframe::App for RustStudioApp {
                         };
                         ui.label(lang);
                         ui.label(path.display().to_string());
+                        // LSP-статус языкового сервера (этап 2 roadmap).
+                        if let Some(msg) = &self.lsp_status_msg {
+                            ui.separator();
+                            ui.label(msg.clone());
+                        }
+                        // Счетчик диагностик от языкового сервера.
+                        if !self.lsp_diagnostics.is_empty() {
+                            ui.separator();
+                            let errs = self
+                                .lsp_diagnostics
+                                .iter()
+                                .filter(|d| d.severity == "error")
+                                .count();
+                            ui.label(format!(
+                                "LSP-диагностики: {} (ошибок: {errs})",
+                                self.lsp_diagnostics.len()
+                            ));
+                        }
                     }
                 }
                 if let Some(msg) = self.status_messages.back() {
@@ -6798,6 +7062,14 @@ impl RustStudioApp {
             *doc.text_mut() = text;
             doc.ensure_highlight();
             doc.mark_dirty();
+            // LSP: уведомить языковой сервер об изменении документа
+            // (этап 2 roadmap). Вызов свободной функции — чтобы
+            // заимствовать только отдельные поля self (lsp_servers и
+            // lsp_rt), не мешая мутационному захвату doc.
+            if let Some(path) = doc.path() {
+                let cur_text = doc.text().to_string();
+                lsp_spawn_change(&self.lsp_servers, self.lsp_rt.handle(), path, &cur_text);
+            }
         }
 
         // Синхронизируем курсор: egui даёт character-index, а Document — byte-offset.
@@ -7963,6 +8235,41 @@ fn clamp_split_ratio(pos: f32, size: f32) -> f32 {
         return 0.5;
     }
     (pos / size).clamp(0.1, 0.9)
+}
+
+/// Запустить фоновую задачу: уведомить языковой сервер об изменении
+/// документа (`didChange`).
+///
+/// Принимает клонированные структуры (не заимствует `self`), поэтому
+/// можно вызывать из блоков, где активен мутационный захват документа.
+fn lsp_spawn_change(
+    servers: &std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                crate::lsp::ServerKind,
+                std::sync::Arc<crate::lsp::LanguageServer>,
+            >,
+        >,
+    >,
+    handle: &tokio::runtime::Handle,
+    path: &std::path::Path,
+    text: &str,
+) {
+    let Some(kind) = crate::lsp::server_kind_for_path(path) else {
+        return;
+    };
+    let servers = servers.clone();
+    let uri = crate::lsp::path_to_uri(path);
+    let text = text.to_string();
+    handle.spawn(async move {
+        let server = {
+            let mut map = servers.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(kind)
+                .or_insert_with(|| crate::lsp::LanguageServer::new(kind))
+                .clone()
+        };
+        let _ = server.did_change(&uri, &text).await;
+    });
 }
 
 #[cfg(test)]
