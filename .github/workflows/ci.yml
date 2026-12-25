@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # Системные библиотеки для сборки eframe (glow + X11 + xkbcommon).
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev
+
+      - name: Build
+        run: |
+          cargo build --verbose 2>&1 | tee /tmp/ci_build.log
+          test ${PIPESTATUS[0]} -eq 0
+
+      - name: Test
+        if: success()
+        run: |
+          cargo test --verbose 2>&1 | tee /tmp/ci_test.log
+          test ${PIPESTATUS[0]} -eq 0
+
+      - name: Release build
+        if: success()
+        run: |
+          cargo build --release --verbose 2>&1 | tee /tmp/ci_release.log
+          test ${PIPESTATUS[0]} -eq 0
+
+      - name: Save logs
+        if: always()
+        run: |
+          mkdir -p logs
+          if [ -f /tmp/ci_build.log ]; then cp /tmp/ci_build.log logs/build.log; fi
+          if [ -f /tmp/ci_test.log ]; then cp /tmp/ci_test.log logs/test.log; fi
+          if [ -f /tmp/ci_release.log ]; then cp /tmp/ci_release.log logs/release.log; fi
+          if [ -f logs/build.log ]; then
+            { echo '```'; tail -n 200 logs/build.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f logs/test.log ]; then
+            { echo '```'; tail -n 200 logs/test.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f logs/release.log ]; then
+            { echo '```'; tail -n 60 logs/release.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs
+          path: logs/
+
+      # При падении сборки/тестов выводим ошибки как аннотации workflow —
+      # они видны в `gh run view`. Следующая строка после `error[...]`
+      # — это location (`--> file:line:col`), поэтому берём её тоже.
+      - name: Annotate failure
+        if: failure()
+        run: |
+          if [ -f logs/build.log ]; then
+            grep -A 6 -E "^error(\[|:)" logs/build.log | head -120 | while IFS= read -r line; do
+              echo "::error::build: $line"
+            done
+          fi
+          if [ -f logs/test.log ]; then
+            grep -E "^test .*FAILED|panicked at|assertion|^error(\[|:)|^failures:" logs/test.log | head -50 | while IFS= read -r line; do
+              echo "::error::test: $line"
+            done
+          fi

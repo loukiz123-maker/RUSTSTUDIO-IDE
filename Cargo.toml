@@ -1,0 +1,28 @@
+[package]
+name = "ruststudio"
+version = "0.1.0"
+edition = "2021"
+description = "RustStudio — нативная десктопная IDE на Rust (реализована с нуля, по функционалу близка к Visual Studio)"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.32", default-features = false, features = ["glow", "x11", "default_fonts"] }
+ecolor = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
+gix = { version = "0.91", default-features = false, features = ["status", "sha1"] }
+# LSP-этап: языковые серверы по stdio (JSON-RPC). tower-lsp даёт
+# `lsp_types` + JSON-RPC-инфраструктуру; tokio — runtime для внешних
+# серверных процессов (rust-analyzer, pyright/pylsp).
+tower-lsp = "0.20"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
+futures = "0.3"
+# Этап 3 (полноценный терминал): PTY через libc (forkpty/ioctl) и VT100/ANSI
+# декодирование через vte. Обе зависимости уже присутствуют в Cargo.lock.
+libc = "0.2"
+vte = "0.14"
+
+[profile.dev]
+opt-level = 1
