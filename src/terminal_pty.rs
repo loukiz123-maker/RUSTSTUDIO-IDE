@@ -338,7 +338,7 @@ impl PtyTerminal {
         let pid = unsafe {
             libc::forkpty(
                 &mut master,
-                std::ptr::null(),
+                std::ptr::null_mut(),
                 std::ptr::null(),
                 std::ptr::null(),
             )
