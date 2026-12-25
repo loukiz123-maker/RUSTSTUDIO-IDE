@@ -142,8 +142,9 @@ fn y_code(item: &gix::status::index_worktree::Item) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gix::dir::Entry;
     use gix::dir::entry::Status as DirStatus;
-    use gix::dir::entry::{Entry, Kind, PathspecMatch};
+    use gix::dir::entry::{Kind, PathspecMatch};
 
     fn untracked_dir_item() -> gix::status::index_worktree::Item {
         gix::status::index_worktree::Item::DirectoryContents {
