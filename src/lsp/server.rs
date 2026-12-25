@@ -281,8 +281,8 @@ impl LanguageServer {
     /// возвращается пусто, чтобы не блокировать UI.
     pub async fn take_diagnostics(&self) -> Vec<LspDiagnostic> {
         let mut state = match self.state.try_lock() {
-            Some(s) => s,
-            None => return Vec::new(),
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
         };
         let mut out = Vec::new();
         let Some(client) = state.client.as_mut() else {
@@ -330,8 +330,8 @@ impl LanguageServer {
     /// блокировка занята, возвращается текущее состояние без ожидания).
     pub async fn status(&self) -> LspStatus {
         match self.state.try_lock() {
-            Some(state) => state.status.clone(),
-            None => LspStatus::Starting,
+            Ok(state) => state.status.clone(),
+            Err(_) => LspStatus::Starting,
         }
     }
 
