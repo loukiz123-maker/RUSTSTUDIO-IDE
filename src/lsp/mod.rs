@@ -52,11 +52,14 @@ pub fn path_to_uri(path: &Path) -> String {
             Component::RootDir => uri.push('/'),
             Component::CurDir => {}
             Component::ParentDir => uri.push_str("../"),
+            // Катательственные префиксы (например, `\\?\` на Windows) —
+            // rare на Linux; пропускаем (нулевой вклад в URI).
+            Component::Prefix(_) => {}
             Component::Normal(s) => {
-                for byte in s.as_encoded_bytes() {
+                for &byte in s.as_encoded_bytes() {
                     match byte {
                         b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.'
-                        | b'~' => uri.push(*byte as char),
+                        | b'~' => uri.push(byte as char),
                         b'/' => uri.push('/'),
                         _ => uri.push_str(&format!("%{byte:02X}")),
                     }

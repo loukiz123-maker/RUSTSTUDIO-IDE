@@ -180,15 +180,18 @@ impl LanguageServer {
                 }
             }
         }
-        state.status = LspStatus::Error(last_err);
+        state.status = LspStatus::Error(last_err.clone());
         Err(last_err)
     }
 
     /// Уведомить сервер об открытии документа (`didOpen`).
     pub async fn did_open(&self, uri: &str, language_id: &str, text: &str) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        // Разделить guard — чтобы `client` (поле `client`) и `versions`
+        // (поле `versions`) заимствовались независимо (disjoint fields).
+        let state = &mut *state;
         let client = state.client.as_mut().ok_or("сервер не запущен")?;
-        let version = 1;
+        let version: i64 = 1;
         state.versions.insert(uri.to_string(), version);
         client
             .send_notification(
@@ -209,8 +212,9 @@ impl LanguageServer {
     /// Уведомить сервер об изменении документа (`didChange`, полный текст).
     pub async fn did_change(&self, uri: &str, text: &str) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        let state = &mut *state;
         let client = state.client.as_mut().ok_or("сервер не запущен")?;
-        let version = state.versions.entry(uri.to_string()).or_insert(1);
+        let version = state.versions.entry(uri.to_string()).or_insert(1i64);
         *version += 1;
         client
             .send_notification(
@@ -227,6 +231,7 @@ impl LanguageServer {
     /// Уведомить сервер об закрытии документа (`didClose`).
     pub async fn did_close(&self, uri: &str) -> Result<(), String> {
         let mut state = self.state.lock().await;
+        let state = &mut *state;
         let client = state.client.as_mut().ok_or("сервер не запущен")?;
         client
             .send_notification(

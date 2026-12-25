@@ -265,10 +265,11 @@ async fn read_message(reader: &mut BufReader<ChildStdout>) -> Result<Option<RpcM
             break;
         }
         if let Some(v) = trimmed.strip_prefix("Content-Length:") {
-            content_length = v
-                .trim()
-                .parse()
-                .map_err(|e| RpcError::Protocol(format!("Content-Length: {e}")))?;
+            content_length = Some(
+                v.trim()
+                    .parse::<usize>()
+                    .map_err(|e| RpcError::Protocol(format!("Content-Length: {e}")))?,
+            );
         }
     }
     let len =
