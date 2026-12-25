@@ -69,7 +69,7 @@ jobs:
         if: failure()
         run: |
           if [ -f logs/build.log ]; then
-            grep -A 1 -E "^error(\[|:)" logs/build.log | head -80 | while IFS= read -r line; do
+            grep -A 6 -E "^error(\[|:)" logs/build.log | head -120 | while IFS= read -r line; do
               echo "::error::build: $line"
             done
           fi
