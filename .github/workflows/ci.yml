@@ -63,12 +63,13 @@ jobs:
           path: logs/
 
       # При падении сборки/тестов выводим ошибки как аннотации workflow —
-      # они видны в `gh run view`.
+      # они видны в `gh run view`. Следующая строка после `error[...]`
+      # — это location (`--> file:line:col`), поэтому берём её тоже.
       - name: Annotate failure
         if: failure()
         run: |
           if [ -f logs/build.log ]; then
-            grep -E "^error(\[|:)" logs/build.log | head -40 | while IFS= read -r line; do
+            grep -A 1 -E "^error(\[|:)" logs/build.log | head -80 | while IFS= read -r line; do
               echo "::error::build: $line"
             done
           fi
