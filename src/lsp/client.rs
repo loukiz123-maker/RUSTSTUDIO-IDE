@@ -131,7 +131,7 @@ impl JsonRpcClient {
         // Фоновая задача: читать stdout, распределять ответы/уведомления.
         let read_pending = Arc::clone(&client.pending);
         let read_notified_tx = client.notified_tx.clone();
-        tokio::spawn(read_loop(stdout, read_pending, read_notified_tx));
+        tokio::spawn(read_loop(BufReader::new(stdout), read_pending, read_notified_tx));
 
         Ok(client)
     }
