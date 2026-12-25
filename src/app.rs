@@ -22,6 +22,7 @@ use crate::git_status;
 use crate::panels::SearchPanel;
 use crate::pyintel;
 use crate::terminal::Terminal;
+use crate::terminal_pty::PtyTerminal;
 use crate::theme::Theme;
 
 /// Высота строки в редакторе (шрифт 14pt, моноширинный).
@@ -85,6 +86,13 @@ pub struct RustStudioApp {
     search_panel: SearchPanel,
     /// Встроенная панель команд.
     terminal: Terminal,
+    /// Полноценный терминал: реальный shell в PTY (Этап 3).
+    /// `None`, пока пользователь не включил режим shell.
+    pty: Option<PtyTerminal>,
+    /// Включен ли режим shell (PTY) в панели терминала.
+    pty_mode: bool,
+    /// Транскрипт вывода PTY-терминала (накопленный, с лимитом).
+    pty_transcript: crate::terminal::OutputBuffer,
     /// Отладчик (реальная сессия pdb, см. `debugger::AVAILABLE`).
     debugger: Debugger,
     /// Открыт диалог «Сохранить как…».
@@ -694,6 +702,9 @@ impl RustStudioApp {
             root,
             search_panel: SearchPanel::new(),
             terminal: Terminal::new(),
+            pty: None,
+            pty_mode: false,
+            pty_transcript: crate::terminal::OutputBuffer::new(),
             debugger: Debugger::new(),
             save_as_dialog: None,
             runs: Vec::new(),
@@ -2130,6 +2141,77 @@ impl RustStudioApp {
         }
     }
 
+    /// Собрать накопившийся вывод PTY-терминала в транскрипт.
+    ///
+    /// Зовётся каждым кадром: забирает завершённые строки из [`PtyTerminal`]
+    /// и накапливает в [`OutputBuffer`] (с лимитом), чтобы панель показывала
+    /// поступающий вывод реального shell.
+    fn drain_pty(&mut self) {
+        let Some(pty) = self.pty.as_mut() else {
+            return;
+        };
+        let out = pty.drain();
+        if out.is_empty() {
+            return;
+        }
+        self.pty_transcript.push_str(&out);
+        let ends_with_nl = self.pty_transcript.text().ends_with('\n');
+        if !ends_with_nl {
+            self.pty_transcript.push_str("\n");
+        }
+    }
+
+    /// Запустить shell в PTY (с полным перехватом на `/bin/sh`).
+    fn spawn_pty(&mut self) {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let mut pty = PtyTerminal::spawn(&shell, &self.root, 100, 30);
+        if pty.is_err() {
+            // $SHELL недоступен/некорректен — откатываемся к предустановленному.
+            pty = PtyTerminal::spawn("/bin/sh", &self.root, 100, 30);
+        }
+        match pty {
+            Ok(pty) => {
+                self.pty = Some(pty);
+                self.push_status(format!("Терминал: запущен shell «{shell}»"));
+            }
+            Err(e) => {
+                self.pty_mode = false;
+                self.push_status(format!("Терминал: не удалось запустить shell: {e}"));
+            }
+        }
+    }
+
+    /// Переключить панель терминала между фиксированной панелю команд и
+    /// полноценным shell (PTY). При включении запускает shell, при выключении
+    /// завершает его.
+    fn set_pty_mode(&mut self, on: bool) {
+        if self.pty_mode == on {
+            return;
+        }
+        self.pty_mode = on;
+        if on {
+            // Перезапускаем shell, если ещё не запущен или уже умер.
+            let alive = self
+                .pty
+                .as_ref()
+                .map(|p| p.is_alive())
+                .unwrap_or(false);
+            if !alive {
+                self.spawn_pty();
+            }
+            self.pty_transcript = crate::terminal::OutputBuffer::new();
+            self.push_status("Терминал: режим shell (PTY) включён");
+        } else {
+            if let Some(pty) = self.pty.take() {
+                pty.kill();
+            }
+            self.push_status("Терминал: режим команд");
+        }
+    }
+
     /// Опрос результата фонового определения Cargo-workspace.
     fn poll_cargo_detect(&mut self) {
         let Some(rx) = self.cargo_detect_rx.take() else {
@@ -3275,6 +3357,8 @@ impl eframe::App for RustStudioApp {
         self.handle_shortcuts(ctx);
         // Собираем вывод и проверяем завершение запущенных программ.
         self.poll_runs();
+        // Собираем вывод PTY-терминала (реального shell) в транскрипт.
+        self.drain_pty();
         // Собираем вывод сессии отладки и фиксируем приостановку pdb.
         self.poll_debug();
         // LSP: обработать результат автодополнения и статус сервера.
@@ -7654,8 +7738,20 @@ impl RustStudioApp {
 
     /// Отрисовать терминал.
     fn render_terminal(&mut self, ui: &mut egui::Ui) {
-        // История команд: ScrollArea с auto-прокруткой к концу — при
-        // добавлении нового вывода терминал сам следит за новыми
+        // Переключатель режима терминала: фиксированная панель команд или
+        // полноценный shell (PTY). Переключатель меняет `pty_mode` и
+        // запускает/завершает shell (см. `set_pty_mode`).
+        let mut pty_on = self.pty_mode;
+        let pty_resp = ui.checkbox(&mut pty_on, "Shell (PTY)");
+        if pty_resp.changed() {
+            self.set_pty_mode(pty_on);
+        }
+        if self.pty_mode && ui.button("↻ перезапустить shell").clicked() {
+            self.spawn_pty();
+        }
+        ui.separator();
+        // История команд / транскрипт: ScrollArea с auto-прокруткой к концу —
+        // при добавлении нового вывода терминал сам следит за новыми
         // строками, пока пользователь не скроллит вверх (stick_to_bottom).
         let mut scroll = egui::ScrollArea::vertical();
         if self.terminal_autoscroll {
@@ -7663,6 +7759,14 @@ impl RustStudioApp {
         }
         scroll.auto_shrink([false, false])
             .show(ui, |ui| {
+                if self.pty_mode {
+                    // Полноценный терминал: показываем транскрипт shell.
+                    let text = self.pty_transcript.text().to_string();
+                    if !text.is_empty() {
+                        ui.label(&text);
+                    }
+                    return;
+                }
                 let alt = ui.ctx().input(|i| i.modifiers.alt);
                 for (i, cmd) in self.terminal.history.iter().enumerate() {
                     // Alt+перетаскивание — блочное выделение строк истории.
@@ -7790,6 +7894,22 @@ impl RustStudioApp {
         // Enter в активном поле ввода — выполнить команду.
         if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let cmd = self.terminal.input.clone();
+            // Полноценный терминал: передаём строку в реальный shell (PTY).
+            // Вывод декодируется и появляется в транскрипте (см. drain_pty).
+            let pty_active = self.pty_mode
+                && self.pty.as_ref().map(|p| p.is_alive()).unwrap_or(false);
+            if pty_active {
+                let send_res = self.pty.as_mut().unwrap().send_line(&cmd);
+                if let Err(e) = send_res {
+                    self.terminal.push_command(
+                        cmd.clone(),
+                        format!("$ {cmd}\nошибка отправки в shell: {e}"),
+                        Some(1),
+                    );
+                }
+                self.terminal.clear();
+                return;
+            }
             let result = crate::terminal::execute_command(&self.terminal.cwd, &cmd);
             if let Some(path) = result.start_run {
                 // Асинхронный запуск: фиксируем команду в истории, а сам

@@ -24,6 +24,7 @@ mod syntax;
 mod syntect_hl;
 mod theme;
 mod terminal;
+mod terminal_pty;
 
 #[cfg(test)]
 mod tests;

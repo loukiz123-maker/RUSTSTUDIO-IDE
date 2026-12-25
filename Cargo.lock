@@ -5560,12 +5560,14 @@ dependencies = [
  "eframe",
  "futures",
  "gix",
+ "libc",
  "regex",
  "serde",
  "serde_json",
  "syntect",
  "tokio",
  "tower-lsp",
+ "vte",
 ]
 
 [[package]]

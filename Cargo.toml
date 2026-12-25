@@ -19,6 +19,10 @@ gix = { version = "0.91", default-features = false, features = ["status", "sha1"
 tower-lsp = "0.20"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
 futures = "0.3"
+# Этап 3 (полноценный терминал): PTY через libc (forkpty/ioctl) и VT100/ANSI
+# декодирование через vte. Обе зависимости уже присутствуют в Cargo.lock.
+libc = "0.2"
+vte = "0.14"
 
 [profile.dev]
 opt-level = 1
